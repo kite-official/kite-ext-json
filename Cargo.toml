@@ -1,10 +1,10 @@
 [package]
-name = "kite-ext-color"
-version = "0.2.0"
+name = "kite-ext-json"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Kite 示例扩展：色彩编码转换与查看器"
+description = "Kite 的 JSON 编辑器扩展：格式化、压缩、排序、转义与路径过滤"
 
 [lib]
 crate-type = ["cdylib"]
