@@ -1,8 +1,9 @@
 //! Kite 扩展：JSON 编辑器（复刻 uTools JSON 编辑器）。
 //!
 //! 功能：
-//! * 带行号与语法高亮的原生 JSON 文本编辑器（插入、删除、方向键、选区、复制/粘贴）；
-//! * 工具栏：格式化、压缩、排序、转义、去转义、复制、清空；
+//! * 带行号、折叠与语法高亮的原生 JSON 文本编辑器（插入、删除、方向键、选区、复制/粘贴）；
+//! * 底部工具条：格式化、折叠/展开全部、去除注释、压缩并复制、压缩转义并复制、
+//!   JSON 转 XML 并复制、JSON 转 TypeScript 并复制；
 //! * 路径过滤（JS 过滤子集）：`.key.subkey`、`.[0][1]`、`.items.map(x => x.name)`、
 //!   `.items.filter(x => x.active == true).length` 等；
 //! * 附加命令 `urlparams2json`：把 `a=1&b[c]=2` 形式的 URL 参数转换为 JSON。
@@ -12,12 +13,14 @@
 
 use kite_sdk::gpui::{
     App, Bounds, ClickEvent, DispatchPhase, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Style, TextAlign, TextRun, Window, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    InspectorElementId, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, Path, PathBuilder,
+    PathStyle, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StrokeOptions, Style, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use kite_sdk::prelude::*;
 use kite_sdk::{Extension, ExtensionHost, export_extension};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -51,15 +54,6 @@ const AMBER: u32 = 0xF59E0B;
 fn text_primary() -> Rgba {
     rgb(0xE6EAF2)
 }
-fn text_muted() -> Rgba {
-    rgb(0x8D96AD)
-}
-fn text_dim() -> Rgba {
-    rgb(0x5F6880)
-}
-fn white(alpha: u8) -> Rgba {
-    rgba((0xFFFFFF << 8) | alpha as u32)
-}
 fn accent() -> Rgba {
     rgb(AMBER)
 }
@@ -79,10 +73,28 @@ fn json_number_color() -> Rgba {
     rgb(0xB5CEA8)
 }
 fn json_keyword_color() -> Rgba {
-    rgb(0xC586C0)
+    rgb(0x569CD6)
 }
 fn json_punct_color() -> Rgba {
-    rgb(0xB6BDCC)
+    rgb(0xD4D4D4)
+}
+fn editor_bg() -> Rgba {
+    rgb(0x1E1E1E)
+}
+fn bar_bg() -> Rgba {
+    rgb(0x303133)
+}
+fn filter_bg() -> Rgba {
+    rgb(0x515151)
+}
+fn icon_color() -> Rgba {
+    rgb(0xE2E2E2)
+}
+fn gutter_number_color() -> Rgba {
+    rgb(0x858585)
+}
+fn gutter_active_number_color() -> Rgba {
+    rgb(0xC6C6C6)
 }
 
 // ---------------------------------------------------------------------------
@@ -522,6 +534,7 @@ fn format_minified(value: &Json) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn sort_json(value: &Json) -> Json {
     match value {
         Json::Array(items) => Json::Array(items.iter().map(sort_json).collect()),
@@ -546,6 +559,7 @@ fn escape_as_json_string(text: &str) -> String {
 }
 
 /// Decode backslash escape sequences in `text` (without surrounding quotes).
+#[allow(dead_code)]
 fn unescape_sequences(text: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -611,6 +625,7 @@ fn unescape_sequences(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn unescape_text(text: &str) -> Result<String, String> {
     let trimmed = text.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
@@ -619,6 +634,369 @@ fn unescape_text(text: &str) -> Result<String, String> {
         }
     }
     unescape_sequences(text)
+}
+
+/// Remove `//` and `/* ... */` comments outside JSON strings.
+fn strip_json_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn xml_tag_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else if !out.is_empty() {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("item");
+    }
+    if out.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn xml_scalar(value: &Json) -> String {
+    match value {
+        Json::Null => String::new(),
+        Json::Bool(true) => "true".into(),
+        Json::Bool(false) => "false".into(),
+        Json::Number(number) => number.clone(),
+        Json::Str(text) => text.clone(),
+        other => format_minified(other),
+    }
+}
+
+fn write_xml(value: &Json, tag: &str, depth: usize, out: &mut String) {
+    let indent = "  ".repeat(depth);
+    match value {
+        Json::Array(items) => {
+            if items.is_empty() {
+                out.push_str(&format!("{indent}<{tag}/>\n"));
+            } else {
+                for item in items {
+                    write_xml(item, tag, depth, out);
+                }
+            }
+        }
+        Json::Object(entries) => {
+            let tag = xml_tag_name(tag);
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            let mut body: Vec<(&str, &Json)> = Vec::new();
+            for (key, item) in entries {
+                if let Some(attr) = key.strip_prefix('@') {
+                    attrs.push((xml_tag_name(&attr.replace('/', "-")), xml_scalar(item)));
+                } else {
+                    body.push((key.as_str(), item));
+                }
+            }
+            out.push_str(&indent);
+            out.push('<');
+            out.push_str(&tag);
+            for (name, value) in &attrs {
+                out.push_str(&format!(" {name}=\"{}\"", xml_escape(value)));
+            }
+            if body.is_empty() {
+                out.push_str("/>\n");
+                return;
+            }
+            let text_only = body
+                .iter()
+                .all(|&(key, _)| key == "#text" || key == "#cdata");
+            out.push('>');
+            if text_only {
+                for &(key, item) in &body {
+                    if key == "#cdata" {
+                        out.push_str("<![CDATA[");
+                        out.push_str(&xml_scalar(item));
+                        out.push_str("]]>");
+                    } else {
+                        out.push_str(&xml_escape(&xml_scalar(item)));
+                    }
+                }
+                out.push_str(&format!("</{tag}>\n"));
+            } else {
+                out.push('\n');
+                for &(key, item) in &body {
+                    if key == "#text" {
+                        let text = xml_escape(&xml_scalar(item));
+                        if !text.trim().is_empty() {
+                            out.push_str(&format!("{indent}  {text}\n"));
+                        }
+                    } else if key == "#cdata" {
+                        out.push_str(&format!(
+                            "{indent}  <![CDATA[{}]]>\n",
+                            xml_scalar(item)
+                        ));
+                    } else {
+                        write_xml(item, key, depth + 1, out);
+                    }
+                }
+                out.push_str(&format!("{indent}</{tag}>\n"));
+            }
+        }
+        Json::Null => out.push_str(&format!("{indent}<{tag}/>\n")),
+        Json::Bool(true) => out.push_str(&format!("{indent}<{tag}>true</{tag}>\n")),
+        Json::Bool(false) => out.push_str(&format!("{indent}<{tag}>false</{tag}>\n")),
+        Json::Number(number) => out.push_str(&format!("{indent}<{tag}>{number}</{tag}>\n")),
+        Json::Str(text) => out.push_str(&format!(
+            "{indent}<{tag}>{}</{tag}>\n",
+            xml_escape(text)
+        )),
+    }
+}
+
+fn json_to_xml(value: &Json) -> String {
+    let mut out = String::new();
+    match value {
+        Json::Array(items) => {
+            out.push_str("<root>\n");
+            for item in items {
+                write_xml(item, "element", 1, &mut out);
+            }
+            out.push_str("</root>");
+        }
+        Json::Object(entries) => match entries.len() {
+            0 => out.push_str("<root></root>"),
+            1 => {
+                let (key, item) = &entries[0];
+                if let Json::Array(items) = item {
+                    out.push_str("<root>\n");
+                    for element in items {
+                        write_xml(element, key, 1, &mut out);
+                    }
+                    out.push_str("</root>");
+                } else {
+                    write_xml(item, key, 0, &mut out);
+                    while out.ends_with('\n') {
+                        out.pop();
+                    }
+                }
+            }
+            _ => {
+                out.push_str("<root>\n");
+                for (key, item) in entries {
+                    write_xml(item, key, 1, &mut out);
+                }
+                out.push_str("</root>");
+            }
+        },
+        other => {
+            write_xml(other, "root", 0, &mut out);
+            while out.ends_with('\n') {
+                out.pop();
+            }
+        }
+    }
+    out
+}
+
+fn ts_pascal(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '$' && ch != '_') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            if out.is_empty() && first.is_ascii_digit() {
+                out.push('T');
+            }
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("Item");
+    }
+    out
+}
+
+fn ts_prop_key(key: &str) -> String {
+    let valid = {
+        let mut chars = key.chars();
+        match chars.next() {
+            Some(first) if first.is_ascii_alphabetic() || first == '_' || first == '$' => {
+                chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+            }
+            _ => false,
+        }
+    };
+    if valid {
+        key.to_string()
+    } else {
+        format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+struct TsGenerator {
+    used: Vec<String>,
+    blocks: Vec<String>,
+}
+
+impl TsGenerator {
+    fn new() -> Self {
+        Self {
+            used: Vec::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    fn unique_name(&mut self, base: &str) -> String {
+        let mut name = base.to_string();
+        let mut counter = 2usize;
+        while self.used.iter().any(|used| used == &name) {
+            name = format!("{base}{counter}");
+            counter += 1;
+        }
+        self.used.push(name.clone());
+        name
+    }
+
+    fn object_type(&mut self, entries: &[(String, Json)], hint: &str) -> String {
+        let name = self.unique_name(&ts_pascal(hint));
+        let mut lines = Vec::new();
+        for (key, value) in entries {
+            let property = ts_prop_key(key);
+            let ty = self.type_of(value, &ts_pascal(key));
+            lines.push(format!("  {property}: {ty};"));
+        }
+        let mut block = format!("interface {name} {{\n");
+        for line in lines {
+            block.push_str(&line);
+            block.push('\n');
+        }
+        block.push('}');
+        self.blocks.push(block);
+        name
+    }
+
+    fn type_of(&mut self, value: &Json, hint: &str) -> String {
+        match value {
+            Json::Null => "null".into(),
+            Json::Bool(_) => "boolean".into(),
+            Json::Number(_) => "number".into(),
+            Json::Str(_) => "string".into(),
+            Json::Array(items) => {
+                if items.is_empty() {
+                    return "any[]".into();
+                }
+                if items.iter().all(|item| matches!(item, Json::Object(_))) {
+                    if let Json::Object(entries) = &items[0] {
+                        let name = self.object_type(entries, hint);
+                        return format!("{name}[]");
+                    }
+                }
+                let mut types: Vec<String> = Vec::new();
+                for item in items {
+                    let ty = self.type_of(item, hint);
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                    }
+                }
+                if types.len() == 1 {
+                    format!("{}[]", types[0])
+                } else {
+                    format!("({})[]", types.join(" | "))
+                }
+            }
+            Json::Object(entries) => self.object_type(entries, hint),
+        }
+    }
+}
+
+fn json_to_typescript(value: &Json) -> String {
+    let mut generator = TsGenerator::new();
+    let root = match value {
+        Json::Object(entries) => generator.object_type(entries, "RootObject"),
+        other => {
+            let ty = generator.type_of(other, "Item");
+            format!("type RootObject = {ty};")
+        }
+    };
+    let mut blocks = generator.blocks;
+    blocks.reverse();
+    let mut out = String::new();
+    if root.starts_with("type ") {
+        for block in blocks {
+            out.push_str(&block);
+            out.push_str("\n\n");
+        }
+        out.push_str(&root);
+    } else {
+        for block in blocks {
+            out.push_str(&block);
+            out.push_str("\n\n");
+        }
+        while out.ends_with('\n') {
+            out.pop();
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1479,19 +1857,392 @@ fn locate_line(lines: &[LineInfo], cursor: usize) -> (usize, usize) {
 }
 
 // ---------------------------------------------------------------------------
+// Folding helpers
+// ---------------------------------------------------------------------------
+
+/// Map each line index to the last line of the bracket block it opens (if any).
+fn compute_folds(text: &str) -> Vec<Option<usize>> {
+    let line_count = text.split('\n').count().max(1);
+    let mut folds: Vec<Option<usize>> = vec![None; line_count];
+    let mut stack: Vec<(usize, char)> = Vec::new();
+    let mut line = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            } else if ch == '\n' {
+                line += 1;
+            }
+            continue;
+        }
+        match ch {
+            '\n' => line += 1,
+            '"' => in_string = true,
+            '{' | '[' => stack.push((line, ch)),
+            '}' | ']' => {
+                let expected = if ch == '}' { '{' } else { '[' };
+                if let Some((open_line, open_ch)) = stack.pop() {
+                    if open_ch == expected && line > open_line {
+                        let slot = &mut folds[open_line];
+                        if slot.is_none_or(|end| end < line) {
+                            *slot = Some(line);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    folds
+}
+
+fn visible_rows(
+    line_count: usize,
+    folds: &[Option<usize>],
+    collapsed: &HashSet<usize>,
+) -> Vec<usize> {
+    let mut rows = Vec::with_capacity(line_count);
+    let mut line = 0usize;
+    while line < line_count {
+        rows.push(line);
+        if collapsed.contains(&line) {
+            if let Some(Some(end)) = folds.get(line) {
+                if *end > line {
+                    line = *end + 1;
+                    continue;
+                }
+            }
+        }
+        line += 1;
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Icon element (vector icons drawn with PathBuilder)
+// ---------------------------------------------------------------------------
+
+const ICON_SIZE: f32 = 20.0;
+
+#[derive(Clone, Copy)]
+enum IconKind {
+    Braces,
+    Fold,
+    Unfold,
+    Comment,
+    Compress,
+    Angle,
+    Document,
+}
+
+struct IconElement {
+    kind: IconKind,
+    color: Rgba,
+}
+
+impl Element for IconElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<Path>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(ICON_SIZE).into();
+        style.size.height = px(ICON_SIZE).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        build_icon_path(self.kind, bounds)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if let Some(path) = prepaint.take() {
+            window.paint_path(path, self.color);
+        }
+    }
+}
+
+/// Invisible 1px element placed after the filter text; it reports the caret
+/// position of the JS filter field to the launcher for IME placement.
+struct FilterCaretProbe {
+    entity: Entity<JsonExtension>,
+}
+
+impl Element for FilterCaretProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(1.).into();
+        style.size.height = px(18.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let _ = self.entity.update(cx, |ext, _| {
+            if ext.filter_focused {
+                ext.caret_bounds = Some([
+                    bounds.left().as_f32(),
+                    bounds.top().as_f32(),
+                    1.0,
+                    bounds.size.height.as_f32(),
+                ]);
+            }
+        });
+    }
+}
+
+fn stroke_path(width: f32) -> PathBuilder {
+    PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.0,
+    }))
+}
+
+fn rounded_rect_path(
+    b: &mut PathBuilder,
+    p: impl Fn(f32, f32) -> Point<Pixels>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: f32,
+) {
+    b.move_to(p(x0 + r, y0));
+    b.line_to(p(x1 - r, y0));
+    b.curve_to(p(x1, y0 + r), p(x1, y0));
+    b.line_to(p(x1, y1 - r));
+    b.curve_to(p(x1 - r, y1), p(x1, y1));
+    b.line_to(p(x0 + r, y1));
+    b.curve_to(p(x0, y1 - r), p(x0, y1));
+    b.line_to(p(x0, y0 + r));
+    b.curve_to(p(x0 + r, y0), p(x0, y0));
+    b.close();
+}
+
+fn build_icon_path(kind: IconKind, bounds: Bounds<Pixels>) -> Option<Path> {
+    let ox = bounds.left().as_f32();
+    let oy = bounds.top().as_f32();
+    let scale = 1.22f32;
+    let p = |x: f32, y: f32| {
+        point(
+            px(ox + 10.0 + (x - 10.0) * scale),
+            px(oy + 10.0 + (y - 10.0) * scale),
+        )
+    };
+
+    let b = match kind {
+        IconKind::Braces => {
+            let mut b = stroke_path(1.9);
+            // Left brace
+            b.move_to(p(8.2, 2.6));
+            b.line_to(p(6.9, 2.6));
+            b.curve_to(p(5.8, 3.7), p(5.8, 2.6));
+            b.line_to(p(5.8, 7.2));
+            b.curve_to(p(4.4, 10.0), p(5.8, 9.3));
+            b.curve_to(p(5.8, 12.8), p(5.8, 10.7));
+            b.line_to(p(5.8, 15.3));
+            b.curve_to(p(6.9, 16.4), p(5.8, 16.4));
+            b.line_to(p(8.2, 16.4));
+            // Right brace
+            b.move_to(p(11.8, 2.6));
+            b.line_to(p(13.1, 2.6));
+            b.curve_to(p(14.2, 3.7), p(14.2, 2.6));
+            b.line_to(p(14.2, 7.2));
+            b.curve_to(p(15.6, 10.0), p(14.2, 9.3));
+            b.curve_to(p(14.2, 12.8), p(14.2, 10.7));
+            b.line_to(p(14.2, 15.3));
+            b.curve_to(p(13.1, 16.4), p(14.2, 16.4));
+            b.line_to(p(11.8, 16.4));
+            b
+        }
+        IconKind::Fold => {
+            let mut b = stroke_path(2.0);
+            b.move_to(p(4.8, 5.0));
+            b.line_to(p(10.0, 8.9));
+            b.line_to(p(15.2, 5.0));
+            b.move_to(p(4.8, 15.0));
+            b.line_to(p(10.0, 11.1));
+            b.line_to(p(15.2, 15.0));
+            b
+        }
+        IconKind::Unfold => {
+            let mut b = stroke_path(2.0);
+            b.move_to(p(5.2, 6.4));
+            b.line_to(p(10.0, 2.6));
+            b.line_to(p(14.8, 6.4));
+            b.move_to(p(5.2, 13.6));
+            b.line_to(p(10.0, 17.4));
+            b.line_to(p(14.8, 13.6));
+            b
+        }
+        IconKind::Comment => {
+            let mut b = stroke_path(1.8);
+            rounded_rect_path(&mut b, p, 3.0, 4.0, 16.8, 14.6, 1.8);
+            b.move_to(p(6.6, 8.3));
+            b.line_to(p(13.2, 8.3));
+            b.move_to(p(6.6, 11.0));
+            b.line_to(p(11.2, 11.0));
+            b.move_to(p(3.6, 3.0));
+            b.line_to(p(16.6, 17.0));
+            b
+        }
+        IconKind::Compress => {
+            let mut b = stroke_path(1.8);
+            b.move_to(p(10.0, 2.8));
+            b.line_to(p(10.0, 6.6));
+            b.move_to(p(7.8, 4.5));
+            b.line_to(p(10.0, 6.8));
+            b.line_to(p(12.2, 4.5));
+            b.move_to(p(4.6, 9.4));
+            b.line_to(p(15.4, 9.4));
+            b.move_to(p(4.6, 11.4));
+            b.line_to(p(15.4, 11.4));
+            b.move_to(p(10.0, 17.2));
+            b.line_to(p(10.0, 13.4));
+            b.move_to(p(7.8, 15.5));
+            b.line_to(p(10.0, 13.2));
+            b.line_to(p(12.2, 15.5));
+            b
+        }
+        IconKind::Angle => {
+            let mut b = stroke_path(2.0);
+            b.move_to(p(7.6, 4.9));
+            b.line_to(p(2.7, 10.0));
+            b.line_to(p(7.6, 15.1));
+            b.move_to(p(12.4, 4.9));
+            b.line_to(p(17.3, 10.0));
+            b.line_to(p(12.4, 15.1));
+            b
+        }
+        IconKind::Document => {
+            let mut b = PathBuilder::fill();
+            b.add_polygon(
+                &[
+                    p(4.6, 2.4),
+                    p(11.9, 2.4),
+                    p(15.6, 6.1),
+                    p(15.6, 17.6),
+                    p(4.6, 17.6),
+                ],
+                true,
+            );
+            b.add_polygon(
+                &[
+                    p(7.0, 9.0),
+                    p(13.6, 9.0),
+                    p(13.6, 10.8),
+                    p(7.0, 10.8),
+                ],
+                true,
+            );
+            b.add_polygon(
+                &[
+                    p(7.0, 12.3),
+                    p(11.6, 12.3),
+                    p(11.6, 14.1),
+                    p(7.0, 14.1),
+                ],
+                true,
+            );
+            b
+        }
+    };
+    b.build().ok()
+}
+
+// ---------------------------------------------------------------------------
 // Editor element
 // ---------------------------------------------------------------------------
 
 const LINE_HEIGHT: f32 = 20.0;
-const PAD_TOP: f32 = 8.0;
-const PAD_LEFT: f32 = 10.0;
-const GUTTER_WIDTH: f32 = 46.0;
+const PAD_TOP: f32 = 6.0;
+const GUTTER_WIDTH: f32 = 58.0;
+const CODE_LEFT: f32 = 62.0;
 const CODE_FONT_SIZE: f32 = 13.0;
+const NUMBER_FONT_SIZE: f32 = 11.5;
 const ESTIMATED_ROWS: usize = 20;
 
 struct JsonEditorElement {
     entity: Entity<JsonExtension>,
     lines: Arc<Vec<LineInfo>>,
+    display: Arc<Vec<usize>>,
+    folds: Arc<Vec<Option<usize>>>,
+    collapsed: Arc<HashSet<usize>>,
     cursor: usize,
     selection: Option<(usize, usize)>,
     scroll: usize,
@@ -1505,6 +2256,7 @@ struct EditorPrepaint {
     numbers: Rc<Vec<Option<ShapedLine>>>,
     caret: Option<kite_sdk::gpui::PaintQuad>,
     selection: Vec<kite_sdk::gpui::PaintQuad>,
+    fold_icons: Vec<(Path, bool)>,
     scroll: usize,
 }
 
@@ -1540,38 +2292,42 @@ impl Element for JsonEditorElement {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         let line_height = px(LINE_HEIGHT);
         let pad_top = px(PAD_TOP);
-        let pad_left = px(PAD_LEFT);
-        let gutter = px(GUTTER_WIDTH);
         let font_size = px(CODE_FONT_SIZE);
 
         let text_style = window.text_style();
         let mut font = text_style.font();
         font.family = "Consolas".into();
         let mut number_font = font.clone();
+        number_font.weight = kite_sdk::gpui::FontWeight::NORMAL;
 
+        let display = self.display.clone();
+        let total_rows = display.len();
         let rows = (((bounds.size.height - pad_top * 2.0).as_f32()) / LINE_HEIGHT)
             .floor()
             .max(1.0) as usize;
-        let max_scroll = self.lines.len().saturating_sub(rows);
+        let max_scroll = total_rows.saturating_sub(rows);
         let scroll = self.scroll.min(max_scroll);
-        let end = (scroll + rows + 1).min(self.lines.len());
+        let end = (scroll + rows + 1).min(total_rows);
 
         let (cursor_line, cursor_col) = locate_line(&self.lines, self.cursor);
-        let base_x = bounds.left() + pad_left + gutter;
+        let cursor_row = display.iter().position(|&idx| idx == cursor_line);
+        let base_x = bounds.left() + px(CODE_LEFT);
 
-        let mut shaped: Vec<Option<ShapedLine>> = Vec::with_capacity(end - scroll);
-        let mut numbers: Vec<Option<ShapedLine>> = Vec::with_capacity(end - scroll);
+        let mut shaped: Vec<Option<ShapedLine>> = Vec::with_capacity(end.saturating_sub(scroll));
+        let mut numbers: Vec<Option<ShapedLine>> = Vec::with_capacity(end.saturating_sub(scroll));
         let mut selection_quads: Vec<kite_sdk::gpui::PaintQuad> = Vec::new();
         let mut caret: Option<kite_sdk::gpui::PaintQuad> = None;
-        number_font.weight = kite_sdk::gpui::FontWeight::NORMAL;
+        let mut caret_rect: Option<[f32; 4]> = None;
+        let mut fold_icons: Vec<(Path, bool)> = Vec::new();
 
-        for line_idx in scroll..end {
-            let line = &self.lines[line_idx];
-            let y = bounds.top() + pad_top + px(((line_idx - scroll) as f32) * LINE_HEIGHT);
+        for row in scroll..end {
+            let orig = display[row];
+            let line = &self.lines[orig];
+            let y = bounds.top() + pad_top + px(((row - scroll) as f32) * LINE_HEIGHT);
 
             let runs: Vec<TextRun> = if line.text.is_empty() {
                 vec![TextRun {
@@ -1622,13 +2378,13 @@ impl Element for JsonEditorElement {
                                     point(x0, y),
                                     size((x1 - x0).max(px(2.)), line_height),
                                 ),
-                                rgba(0xF59E0B38),
+                                rgba(0x264F78CC),
                             ));
                         }
                     }
                 }
 
-                if self.show_caret && line_idx == cursor_line {
+                if self.show_caret && cursor_row == Some(row) {
                     let x = base_x + shaped_line.x_for_index(cursor_col);
                     caret = Some(fill(
                         Bounds::new(
@@ -1637,18 +2393,24 @@ impl Element for JsonEditorElement {
                         ),
                         self.accent,
                     ));
+                    caret_rect = Some([
+                        x.as_f32(),
+                        (y + px(2.5)).as_f32(),
+                        1.5,
+                        LINE_HEIGHT - 5.0,
+                    ]);
                 }
             }
             shaped.push(Some(shaped_line));
 
-            let label = (line_idx + 1).to_string();
+            let label = (orig + 1).to_string();
             let label_runs = [TextRun {
                 len: label.len(),
                 font: number_font.clone(),
-                color: if self.editable && self.show_caret && line_idx == cursor_line {
-                    text_muted().into()
+                color: if self.editable && self.show_caret && cursor_row == Some(row) {
+                    gutter_active_number_color().into()
                 } else {
-                    text_dim().into()
+                    gutter_number_color().into()
                 },
                 background_color: None,
                 underline: None,
@@ -1656,11 +2418,35 @@ impl Element for JsonEditorElement {
             }];
             let number_line = window.text_system().shape_line(
                 label.clone().into(),
-                px(12.),
+                px(NUMBER_FONT_SIZE),
                 &label_runs,
                 None,
             );
             numbers.push(Some(number_line));
+
+            if let Some(Some(_)) = self.folds.get(orig) {
+                let collapsed = self.collapsed.contains(&orig);
+                let cx_f = bounds.left().as_f32() + 49.0;
+                let cy_f = y.as_f32() + LINE_HEIGHT / 2.0;
+                let q = |x: f32, y: f32| point(px(x), px(y));
+                let mut b = stroke_path(1.3);
+                if collapsed {
+                    b.move_to(q(cx_f - 1.6, cy_f - 3.2));
+                    b.line_to(q(cx_f + 1.7, cy_f));
+                    b.line_to(q(cx_f - 1.6, cy_f + 3.2));
+                } else {
+                    b.move_to(q(cx_f - 3.2, cy_f - 1.5));
+                    b.line_to(q(cx_f, cy_f + 1.7));
+                    b.line_to(q(cx_f + 3.2, cy_f - 1.5));
+                }
+                if let Ok(path) = b.build() {
+                    fold_icons.push((path, collapsed));
+                }
+            }
+        }
+
+        if let Some(rect) = caret_rect {
+            let _ = self.entity.update(cx, |ext, _| ext.caret_bounds = Some(rect));
         }
 
         EditorPrepaint {
@@ -1668,6 +2454,7 @@ impl Element for JsonEditorElement {
             numbers: Rc::new(numbers),
             caret,
             selection: selection_quads,
+            fold_icons,
             scroll,
         }
     }
@@ -1684,24 +2471,35 @@ impl Element for JsonEditorElement {
     ) {
         let line_height = px(LINE_HEIGHT);
         let pad_top = px(PAD_TOP);
-        let pad_left = px(PAD_LEFT);
-        let gutter = px(GUTTER_WIDTH);
         let scroll = prepaint.scroll;
         let shaped = prepaint.shaped.clone();
         let numbers = prepaint.numbers.clone();
+
+        // Gutter separator
+        window.paint_quad(fill(
+            Bounds::new(
+                point(bounds.left() + px(GUTTER_WIDTH), bounds.top()),
+                size(px(1.), bounds.size.height),
+            ),
+            rgb(0x2B2B2B),
+        ));
 
         for (offset, number) in numbers.iter().enumerate() {
             if let Some(number) = number {
                 let y = bounds.top() + pad_top + px((offset as f32) * LINE_HEIGHT);
                 let _ = number.paint(
-                    point(bounds.left() + pad_left, y),
+                    point(bounds.left() + px(4.), y),
                     line_height,
                     TextAlign::Right,
-                    Some(gutter - px(10.)),
+                    Some(px(30.)),
                     window,
                     cx,
                 );
             }
+        }
+
+        for (path, _collapsed) in prepaint.fold_icons.drain(..) {
+            window.paint_path(path, rgb(0xC5C5C5));
         }
 
         for quad in prepaint.selection.drain(..) {
@@ -1712,7 +2510,7 @@ impl Element for JsonEditorElement {
             if let Some(line) = line {
                 let y = bounds.top() + pad_top + px((offset as f32) * LINE_HEIGHT);
                 let _ = line.paint(
-                    point(bounds.left() + pad_left + gutter, y),
+                    point(bounds.left() + px(CODE_LEFT), y),
                     line_height,
                     TextAlign::Left,
                     None,
@@ -1726,9 +2524,11 @@ impl Element for JsonEditorElement {
             window.paint_quad(caret);
         }
 
-        // Mouse click -> caret placement (or leave filter preview on click).
+        // Mouse click -> caret placement / fold toggle.
         let entity = self.entity.clone();
         let lines = self.lines.clone();
+        let display = self.display.clone();
+        let folds = self.folds.clone();
         let editable = self.editable;
         let shared_shaped = shaped.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, _window, cx| {
@@ -1746,25 +2546,34 @@ impl Element for JsonEditorElement {
             if rel_y < 0.0 {
                 return;
             }
-            let row = (rel_y / LINE_HEIGHT).floor() as usize;
-            let line_idx = scroll + row;
-            if line_idx >= lines.len() {
+            let row = scroll + (rel_y / LINE_HEIGHT).floor() as usize;
+            if row >= display.len() {
                 let _ = entity.update(cx, |ext, cx| ext.click_editor_end(cx));
                 return;
             }
-            let col = match shared_shaped.get(row).and_then(|item| item.as_ref()) {
+            let orig = display[row];
+            let local_x = (event.position.x - bounds.left()).as_f32();
+            if local_x < GUTTER_WIDTH {
+                if local_x >= GUTTER_WIDTH - 22.0
+                    && folds.get(orig).and_then(|fold| *fold).is_some()
+                {
+                    let _ = entity.update(cx, |ext, cx| ext.toggle_fold(orig, cx));
+                }
+                return;
+            }
+            let col = match shared_shaped.get(row - scroll).and_then(|item| item.as_ref()) {
                 Some(shaped_line) => {
-                    let x = event.position.x - bounds.left() - pad_left - gutter;
+                    let x = event.position.x - bounds.left() - px(CODE_LEFT);
                     let raw = if x <= px(0.) {
                         0
                     } else {
                         shaped_line.closest_index_for_x(x)
                     };
-                    clamp_to_line(&lines[line_idx].text, raw)
+                    clamp_to_line(&lines[orig].text, raw)
                 }
                 None => 0,
             };
-            let offset = lines[line_idx].start + col;
+            let offset = lines[orig].start + col;
             let _ = entity.update(cx, |ext, cx| ext.click_editor(offset, cx));
         });
     }
@@ -1777,18 +2586,21 @@ impl Element for JsonEditorElement {
 #[derive(Clone, Copy)]
 enum ToolAction {
     Format,
-    Minify,
-    Sort,
-    Escape,
-    Unescape,
-    Copy,
-    Clear,
+    CollapseAll,
+    ExpandAll,
+    StripComments,
+    MinifyCopy,
+    MinifyQuoteCopy,
+    XmlCopy,
+    TsCopy,
 }
 
 struct JsonExtension {
     host: ExtensionHost,
     text: String,
     lines: Arc<Vec<LineInfo>>,
+    folds: Vec<Option<usize>>,
+    collapsed: HashSet<usize>,
     cursor: usize,
     sel_anchor: Option<usize>,
     preferred_col: Option<usize>,
@@ -1796,6 +2608,9 @@ struct JsonExtension {
     filter: String,
     filter_focused: bool,
     notice: Option<(String, bool)>,
+    /// Caret rectangle in window logical pixels, reported to the launcher
+    /// through `kite_extension_caret_v1` so the IME candidate window follows.
+    caret_bounds: Option<[f32; 4]>,
 }
 
 const SAMPLE_JSON: &str = r#"{
@@ -1821,6 +2636,9 @@ const SAMPLE_JSON: &str = r#"{
   }
 }"#;
 
+const FILTER_PLACEHOLDER: &str =
+    "JS 过滤; 示例 \".key.subkey\"、\"[0][1]\"、\".map(x=>x.val)\"";
+
 fn looks_like_json(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with('{') || trimmed.starts_with('[')) && parse_json(trimmed).is_ok()
@@ -1834,13 +2652,18 @@ fn looks_like_query(text: &str) -> bool {
 impl JsonExtension {
     fn recompute(&mut self) {
         self.lines = Arc::new(build_lines(&self.text));
+        self.folds = compute_folds(&self.text);
+        let folds = self.folds.clone();
+        self.collapsed
+            .retain(|&line| folds.get(line).and_then(|fold| *fold).is_some());
         if self.cursor > self.text.len() {
             self.cursor = self.text.len();
         }
         while self.cursor > 0 && !self.text.is_char_boundary(self.cursor) {
             self.cursor -= 1;
         }
-        self.scroll = self.scroll.min(self.lines.len().saturating_sub(1));
+        let rows = visible_rows(self.lines.len(), &self.folds, &self.collapsed);
+        self.scroll = self.scroll.min(rows.len().saturating_sub(1));
     }
 
     fn replace_all(&mut self, text: String) {
@@ -1849,6 +2672,7 @@ impl JsonExtension {
         self.sel_anchor = None;
         self.preferred_col = None;
         self.scroll = 0;
+        self.collapsed.clear();
         self.recompute();
     }
 
@@ -1865,12 +2689,52 @@ impl JsonExtension {
     }
 
     fn ensure_visible(&mut self) {
+        let rows = visible_rows(self.lines.len(), &self.folds, &self.collapsed);
         let (line, _) = locate_line(&self.lines, self.cursor);
-        if line < self.scroll {
-            self.scroll = line;
-        } else if line >= self.scroll + ESTIMATED_ROWS {
-            self.scroll = line + 1 - ESTIMATED_ROWS;
+        let row = rows
+            .iter()
+            .position(|&idx| idx == line)
+            .or_else(|| rows.iter().rposition(|&idx| idx < line))
+            .unwrap_or(0);
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + ESTIMATED_ROWS {
+            self.scroll = row + 1 - ESTIMATED_ROWS;
         }
+    }
+
+    fn normalize_after_fold(&mut self) {
+        let rows = visible_rows(self.lines.len(), &self.folds, &self.collapsed);
+        let (line, _) = locate_line(&self.lines, self.cursor);
+        if !rows.contains(&line) {
+            let target_cursor = rows
+                .iter()
+                .rev()
+                .find(|&&idx| idx < line)
+                .map(|&idx| {
+                    let target = &self.lines[idx];
+                    target.start + target.text.len()
+                });
+            if let Some(target_cursor) = target_cursor {
+                self.cursor = target_cursor;
+                self.sel_anchor = None;
+                self.preferred_col = None;
+            }
+        }
+        self.scroll = self.scroll.min(rows.len().saturating_sub(1));
+    }
+
+    fn toggle_fold(&mut self, line_idx: usize, cx: &mut Context<Self>) {
+        if !matches!(self.folds.get(line_idx), Some(Some(_))) {
+            return;
+        }
+        if !self.collapsed.remove(&line_idx) {
+            self.collapsed.insert(line_idx);
+        }
+        self.filter_focused = false;
+        self.notice = None;
+        self.normalize_after_fold();
+        self.host.notify(cx);
     }
 
     fn delete_selection(&mut self) -> bool {
@@ -2002,11 +2866,17 @@ impl JsonExtension {
 
     fn move_vertical(&mut self, delta: i32) {
         self.sel_anchor = None;
+        let rows = visible_rows(self.lines.len(), &self.folds, &self.collapsed);
+        if rows.is_empty() {
+            return;
+        }
         let (line_idx, col_bytes) = locate_line(&self.lines, self.cursor);
         let col_bytes = col_bytes.min(self.lines[line_idx].text.len());
         let col_chars = self.lines[line_idx].text[..col_bytes].chars().count();
         let preferred = *self.preferred_col.get_or_insert(col_chars);
-        let target = (line_idx as i32 + delta).clamp(0, self.lines.len() as i32 - 1) as usize;
+        let row = rows.iter().position(|&idx| idx == line_idx).unwrap_or(0);
+        let target_row = (row as i32 + delta).clamp(0, rows.len() as i32 - 1) as usize;
+        let target = rows[target_row];
         let target_line = &self.lines[target];
         let target_chars = target_line.text.chars().count();
         let col = preferred.min(target_chars);
@@ -2171,6 +3041,10 @@ impl JsonExtension {
         }
     }
 
+    fn parse_error_notice(error: &JsonError) -> (String, bool) {
+        (format!("JSON 解析失败：{}", error.display()), true)
+    }
+
     fn apply_json_transform(&mut self, ok_message: &str, transform: impl Fn(&Json) -> String) {
         match parse_json(&self.text) {
             Ok(value) => {
@@ -2179,7 +3053,25 @@ impl JsonExtension {
                 self.notice = Some((ok_message.to_string(), false));
             }
             Err(error) => {
-                self.notice = Some((format!("JSON 解析失败：{}", error.display()), true));
+                self.notice = Some(Self::parse_error_notice(&error));
+            }
+        }
+    }
+
+    fn copy_with<F: Fn(&Json) -> String>(
+        &mut self,
+        cx: &mut Context<Self>,
+        ok_message: &str,
+        render: F,
+    ) {
+        match parse_json(&self.text) {
+            Ok(value) => {
+                let content = render(&value);
+                self.host.copy_to_clipboard(cx, content);
+                self.notice = Some((ok_message.to_string(), false));
+            }
+            Err(error) => {
+                self.notice = Some(Self::parse_error_notice(&error));
             }
         }
     }
@@ -2189,65 +3081,86 @@ impl JsonExtension {
             ToolAction::Format => {
                 self.apply_json_transform("已格式化 JSON", |value| format_pretty(value, 2));
             }
-            ToolAction::Minify => {
-                self.apply_json_transform("已压缩 JSON", format_minified);
-            }
-            ToolAction::Sort => {
-                self.apply_json_transform("已按 Key 排序", |value| format_pretty(&sort_json(value), 2));
-            }
-            ToolAction::Escape => {
-                if self.text.is_empty() {
-                    self.notice = Some(("没有可转义的内容".into(), true));
-                } else {
-                    let escaped = escape_as_json_string(&self.text);
-                    self.replace_all(escaped);
-                    self.notice = Some(("已转义为 JSON 字符串".into(), false));
+            ToolAction::CollapseAll => {
+                for (line, fold) in self.folds.iter().enumerate() {
+                    if fold.is_some() {
+                        self.collapsed.insert(line);
+                    }
                 }
-            }
-            ToolAction::Unescape => match unescape_text(&self.text) {
-                Ok(decoded) => {
-                    self.replace_all(decoded);
-                    self.notice = Some(("已去转义".into(), false));
-                }
-                Err(error) => {
-                    self.notice = Some((error, true));
-                }
-            },
-            ToolAction::Copy => {
-                self.copy_selection_or_all(cx);
-            }
-            ToolAction::Clear => {
-                self.replace_all(String::new());
+                self.filter_focused = false;
+                self.normalize_after_fold();
                 self.notice = None;
+            }
+            ToolAction::ExpandAll => {
+                self.collapsed.clear();
+                self.filter_focused = false;
+                self.normalize_after_fold();
+                self.notice = None;
+            }
+            ToolAction::StripComments => {
+                let stripped = strip_json_comments(&self.text);
+                match parse_json(&stripped) {
+                    Ok(value) => {
+                        let pretty = format_pretty(&value, 2);
+                        self.replace_all(pretty);
+                        self.notice = Some(("已去除注释".into(), false));
+                    }
+                    Err(error) => {
+                        self.replace_all(stripped);
+                        self.notice = Some(Self::parse_error_notice(&error));
+                    }
+                }
+            }
+            ToolAction::MinifyCopy => {
+                self.copy_with(cx, "已复制压缩 JSON", format_minified);
+            }
+            ToolAction::MinifyQuoteCopy => {
+                self.copy_with(cx, "已复制压缩转义 JSON", |value| {
+                    let minified = format_minified(value);
+                    let quoted = escape_as_json_string(&minified);
+                    if quoted.len() >= 2 {
+                        quoted[1..quoted.len() - 1].to_string()
+                    } else {
+                        quoted
+                    }
+                });
+            }
+            ToolAction::XmlCopy => {
+                self.copy_with(cx, "已复制转换 XML", json_to_xml);
+            }
+            ToolAction::TsCopy => {
+                self.copy_with(cx, "已复制转换 TypeScript", json_to_typescript);
             }
         }
         self.host.notify(cx);
     }
 
-    fn tool_button(
+    fn icon(kind: IconKind) -> IconElement {
+        IconElement {
+            kind,
+            color: icon_color(),
+        }
+    }
+
+    fn icon_button(
         id: &'static str,
-        label: &'static str,
+        icon: impl IntoElement + 'static,
         action: ToolAction,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
-            .id(SharedString::from(format!("json-tool-{id}")))
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(6.))
+            .id(SharedString::from(format!("json-icon-{id}")))
+            .w(px(36.))
+            .h(px(38.))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .bg(white(0x08))
-            .border_1()
-            .border_color(white(0x14))
-            .text_size(px(12.))
-            .font_weight(kite_sdk::gpui::FontWeight::MEDIUM)
-            .text_color(text_muted())
+            .bg(bar_bg())
             .cursor_pointer()
-            .hover(|style| style.bg(white(0x16)).text_color(text_primary()))
-            .active(|style| style.opacity(0.8))
-            .child(label)
+            .hover(|style| style.bg(rgb(0x3C3D40)))
+            .active(|style| style.bg(rgb(0x28292B)))
+            .child(icon)
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                 this.run_tool(action, cx);
             }))
@@ -2312,6 +3225,7 @@ impl Extension for JsonExtension {
         }
 
         let lines = Arc::new(build_lines(&text));
+        let folds = compute_folds(&text);
         let cursor = if keyword.starts_with("urlparams") {
             text.len()
         } else {
@@ -2321,6 +3235,8 @@ impl Extension for JsonExtension {
             host: host.clone(),
             text,
             lines,
+            folds,
+            collapsed: HashSet::new(),
             cursor,
             sel_anchor: None,
             preferred_col: None,
@@ -2328,6 +3244,7 @@ impl Extension for JsonExtension {
             filter: String::new(),
             filter_focused: false,
             notice,
+            caret_bounds: None,
         }
     }
 
@@ -2347,61 +3264,44 @@ impl Extension for JsonExtension {
             Some(Err(error)) => (self.lines.clone(), false, Some(error.clone())),
             None => (self.lines.clone(), true, None),
         };
+
+        let rows: Arc<Vec<usize>> = if editable {
+            Arc::new(visible_rows(
+                display_lines.len(),
+                &self.folds,
+                &self.collapsed,
+            ))
+        } else {
+            Arc::new((0..display_lines.len()).collect())
+        };
+        let folds: Arc<Vec<Option<usize>>> = if editable {
+            Arc::new(self.folds.clone())
+        } else {
+            Arc::new(vec![None; display_lines.len()])
+        };
+        let collapsed: Arc<HashSet<usize>> = if editable {
+            Arc::new(self.collapsed.clone())
+        } else {
+            Arc::new(HashSet::new())
+        };
+
         let notice = self
             .notice
             .clone()
             .or_else(|| preview_error.map(|error| (error, true)));
         let selection = self.selection();
         let cursor = self.cursor;
-        let scroll = self.scroll.min(self.lines.len().saturating_sub(1));
+        let scroll = self.scroll.min(rows.len().saturating_sub(1));
         let filter_focused = self.filter_focused;
         let filter_empty = self.filter.is_empty();
         let filter_text = self.filter.clone();
-        let line_count = self.lines.len();
-        let char_count = self.text.chars().count();
 
-        let (notice_text, notice_color) = match &notice {
-            Some((message, true)) => (message.clone(), danger()),
-            Some((message, false)) => (message.clone(), success()),
-            None => (String::new(), text_dim()),
-        };
-
-        // ---- Toolbar -------------------------------------------------------
-        let mut toolbar = div()
-            .h(px(38.))
-            .w_full()
-            .flex_none()
-            .px(px(10.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(Self::tool_button("format", "格式化", ToolAction::Format, cx))
-            .child(Self::tool_button("minify", "压缩", ToolAction::Minify, cx))
-            .child(Self::tool_button("sort", "排序", ToolAction::Sort, cx))
-            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(white(0x12)))
-            .child(Self::tool_button("escape", "转义", ToolAction::Escape, cx))
-            .child(Self::tool_button("unescape", "去转义", ToolAction::Unescape, cx))
-            .child(div().flex_1());
-
-        if !notice_text.is_empty() {
-            toolbar = toolbar.child(
-                div()
-                    .flex_none()
-                    .max_w(px(250.))
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(notice_color)
-                    .child(notice_text),
-            );
-        }
-        toolbar = toolbar
-            .child(Self::tool_button("copy", "复制", ToolAction::Copy, cx))
-            .child(Self::tool_button("clear", "清空", ToolAction::Clear, cx));
-
-        // ---- Editor --------------------------------------------------------
         let editor = JsonEditorElement {
             entity: cx.entity(),
             lines: display_lines,
+            display: rows,
+            folds,
+            collapsed,
             cursor,
             selection,
             scroll,
@@ -2410,48 +3310,49 @@ impl Extension for JsonExtension {
             accent: accent(),
         };
 
-        // ---- Bottom bar: path filter + counts ------------------------------
-        let filter_display = if filter_empty {
-            "示例：.key.subkey | .[0][1] | .items.map(x => x.name)".to_string()
+        // ---- Bottom bar: `this` | JS filter | icon buttons ----------------
+        let filter_display = if filter_empty && !filter_focused {
+            FILTER_PLACEHOLDER.to_string()
         } else if filter_focused {
             format!("{filter_text}▏")
         } else {
-            filter_text
+            filter_text.clone()
         };
+        let filter_color = if filter_empty && !filter_focused {
+            rgb(0xABABAB)
+        } else {
+            rgb(0xD8D8D8)
+        };
+
         let bottom = div()
-            .h(px(34.))
+            .h(px(38.))
             .w_full()
             .flex_none()
-            .px(px(10.))
-            .pb(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
             .child(
                 div()
+                    .w(px(40.))
+                    .h(px(38.))
                     .flex_none()
-                    .text_size(px(11.))
-                    .font_weight(kite_sdk::gpui::FontWeight::SEMIBOLD)
-                    .text_color(text_dim())
-                    .child("JS 过滤"),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(bar_bg())
+                    .text_size(px(12.))
+                    .text_color(rgb(0x9B9B9B))
+                    .child("this"),
             )
             .child(
                 div()
                     .id("json-filter")
                     .flex_1()
                     .min_w(px(0.))
-                    .h(px(24.))
+                    .h(px(38.))
                     .px(px(8.))
-                    .rounded(px(6.))
                     .flex()
                     .items_center()
-                    .bg(white(0x06))
-                    .border_1()
-                    .border_color(if filter_focused {
-                        rgba(0xF59E0B66)
-                    } else {
-                        white(0x12)
-                    })
+                    .bg(filter_bg())
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2463,57 +3364,128 @@ impl Extension for JsonExtension {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .font_family("Consolas")
-                            .text_size(px(11.5))
-                            .text_color(if filter_empty { text_dim() } else { text_primary() })
+                            .text_size(px(12.))
+                            .text_color(filter_color)
                             .truncate()
                             .child(filter_display),
-                    ),
+                    )
+                    .child(FilterCaretProbe {
+                        entity: cx.entity(),
+                    }),
             )
-            .child(
+            .child(Self::icon_button(
+                "format",
+                Self::icon(IconKind::Braces),
+                ToolAction::Format,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "collapse",
+                Self::icon(IconKind::Fold),
+                ToolAction::CollapseAll,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "expand",
+                Self::icon(IconKind::Unfold),
+                ToolAction::ExpandAll,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "comments",
+                Self::icon(IconKind::Comment),
+                ToolAction::StripComments,
+                cx,
+            ))
+            .child(div().w(px(1.)).h(px(24.)).flex_none().bg(rgb(0x56575A)))
+            .child(Self::icon_button(
+                "compress",
+                Self::icon(IconKind::Compress),
+                ToolAction::MinifyCopy,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "quote",
                 div()
                     .flex_none()
-                    .text_size(px(11.))
-                    .text_color(text_dim())
-                    .child(format!("{line_count} 行 · {char_count} 字符")),
+                    .h(px(28.))
+                    .text_size(px(25.))
+                    .font_weight(kite_sdk::gpui::FontWeight::BOLD)
+                    .text_color(icon_color())
+                    .child("”"),
+                ToolAction::MinifyQuoteCopy,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "xml",
+                Self::icon(IconKind::Angle),
+                ToolAction::XmlCopy,
+                cx,
+            ))
+            .child(Self::icon_button(
+                "ts",
+                Self::icon(IconKind::Document),
+                ToolAction::TsCopy,
+                cx,
+            ));
+
+        let mut editor_area = div()
+            .id("json-editor-scroll")
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .bg(editor_bg())
+            .overflow_hidden()
+            .on_scroll(cx.listener(
+                |this: &mut JsonExtension, event: &ScrollEvent, _window, cx| {
+                    let delta = match event.delta {
+                        ScrollDelta::Lines(point) => point.y,
+                        ScrollDelta::Pixels(point) => point.y.as_f32() / LINE_HEIGHT,
+                    };
+                    let rows =
+                        visible_rows(this.lines.len(), &this.folds, &this.collapsed).len();
+                    let max_scroll = rows.saturating_sub(1);
+                    let next = (this.scroll as f32 - delta)
+                        .round()
+                        .clamp(0.0, max_scroll as f32) as usize;
+                    if next != this.scroll {
+                        this.scroll = next;
+                        this.host.notify(cx);
+                    }
+                },
+            ))
+            .child(editor);
+
+        if let Some((message, is_error)) = &notice {
+            editor_area = editor_area.child(
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .bottom(px(10.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .bg(rgb(0x252526))
+                    .border_1()
+                    .border_color(if *is_error {
+                        rgba(0xFF8A8A66)
+                    } else {
+                        rgba(0x34D39966)
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if *is_error { danger() } else { success() })
+                    .child(message.clone()),
             );
+        }
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x10131A))
-            .child(toolbar)
-            .child(
-                div()
-                    .id("json-editor-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .mx(px(10.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(white(0x14))
-                    .bg(rgb(0x14171F))
-                    .overflow_hidden()
-                    .on_scroll(cx.listener(
-                        |this: &mut JsonExtension, event: &ScrollEvent, _window, cx| {
-                            let delta = match event.delta {
-                                ScrollDelta::Lines(point) => point.y,
-                                ScrollDelta::Pixels(point) => point.y.as_f32() / LINE_HEIGHT,
-                            };
-                            let max_scroll = this.lines.len().saturating_sub(1);
-                            let next = (this.scroll as f32 - delta)
-                                .round()
-                                .clamp(0.0, max_scroll as f32)
-                                as usize;
-                            if next != this.scroll {
-                                this.scroll = next;
-                                this.host.notify(cx);
-                            }
-                        },
-                    ))
-                    .child(editor),
-            )
+            .bg(editor_bg())
+            .child(editor_area)
             .child(bottom)
     }
 }
@@ -2522,9 +3494,9 @@ export_extension! {
     extension: JsonExtension,
     id: "kite.json",
     name: "JSON 编辑器",
-    version: "0.1.0",
+    version: "0.1.1",
     author: "Kite",
-    description: "JSON 格式化处理：格式化、压缩、排序、转义/去转义、路径过滤与 URL Params 转 JSON",
+    description: "JSON 格式化处理：格式化、折叠/展开、去注释、压缩复制、转 XML/TypeScript 与路径过滤",
     icon: "icons/code.svg",
     accent: AMBER,
     commands: [
@@ -2532,7 +3504,7 @@ export_extension! {
             keyword: "json",
             keywords: "jsoneditor,json编辑器,json格式化,格式化json,jsonformat,json工具,jsongj,gj",
             title: "JSON 编辑器",
-            subtitle: "格式化、压缩、排序、转义与路径过滤",
+            subtitle: "格式化、压缩复制、转换与路径过滤",
             icon: "icons/code.svg",
             accent: AMBER,
         },
@@ -2583,6 +3555,30 @@ pub extern "C" fn kite_extension_input_v1(
         ext.on_input_event(kind, &text, cx);
     });
     host.notify(cx);
+}
+
+/// Report the caret rectangle (window logical pixels) to the launcher so the
+/// IME candidate window is shown next to it. Returns false when unknown.
+#[unsafe(no_mangle)]
+pub extern "C" fn kite_extension_caret_v1(
+    instance: *mut std::ffi::c_void,
+    cx: &mut App,
+    out: *mut [f32; 4],
+) -> bool {
+    if instance.is_null() || out.is_null() {
+        return false;
+    }
+    // SAFETY: the instance pointer is created by `__kite_create` and stays
+    // valid while the host view is alive; `out` is a valid 4-float buffer.
+    let instance = unsafe { &*(instance as *const __KiteInstance) };
+    let rect = instance.entity.read(cx).caret_bounds;
+    match rect {
+        Some(rect) => {
+            unsafe { *out = rect };
+            true
+        }
+        None => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2685,5 +3681,62 @@ mod tests {
         assert_eq!(locate_line(&lines, 2), (0, 2));
         assert_eq!(locate_line(&lines, 4), (1, 1));
         assert_eq!(locate_line(&lines, 6), (2, 0));
+    }
+
+    #[test]
+    fn strips_comments_outside_strings() {
+        let dirty = "{\n  // line comment\n  \"a\": 1, /* block */\n  \"b\": \"http://x/*y*/\"\n}";
+        let stripped = strip_json_comments(dirty);
+        let value = parse_json(&stripped).unwrap();
+        assert_eq!(
+            format_minified(&value),
+            r#"{"a":1,"b":"http://x/*y*/"}"#
+        );
+    }
+
+    #[test]
+    fn converts_json_to_xml() {
+        let value = parse_json(
+            r##"{"name":"Kite","tags":["a","b"],"user":{"@id":"1","#text":"hi"}}"##,
+        )
+        .unwrap();
+        let xml = json_to_xml(&value);
+        assert!(xml.contains("<name>Kite</name>"), "{xml}");
+        assert!(xml.contains("<tags>a</tags>\n  <tags>b</tags>"), "{xml}");
+        assert!(xml.contains("<user id=\"1\">hi</user>"), "{xml}");
+        let array = parse_json(r#"[{"id":1},{"id":2}]"#).unwrap();
+        let xml = json_to_xml(&array);
+        assert_eq!(xml.matches("<element>").count(), 2, "{xml}");
+    }
+
+    #[test]
+    fn converts_json_to_typescript() {
+        let value = parse_json(
+            r#"{"name":"Kite","stars":128,"enabled":true,"tags":["a"],"extensions":[{"id":"kite.json","enabled":true}]}"#,
+        )
+        .unwrap();
+        let ts = json_to_typescript(&value);
+        assert!(ts.contains("interface RootObject {"), "{ts}");
+        assert!(ts.contains("name: string;"), "{ts}");
+        assert!(ts.contains("stars: number;"), "{ts}");
+        assert!(ts.contains("enabled: boolean;"), "{ts}");
+        assert!(ts.contains("tags: string[];"), "{ts}");
+        assert!(ts.contains("extensions: Extensions[];"), "{ts}");
+        assert!(ts.contains("interface Extensions {"), "{ts}");
+    }
+
+    #[test]
+    fn folds_and_visible_rows() {
+        let text = "{\n  \"a\": {\n    \"b\": 1\n  },\n  \"c\": [\n    1\n  ]\n}";
+        let folds = compute_folds(text);
+        assert_eq!(folds[0], Some(7));
+        assert_eq!(folds[1], Some(3));
+        assert_eq!(folds[4], Some(6));
+        let mut collapsed = HashSet::new();
+        assert_eq!(visible_rows(8, &folds, &collapsed), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        collapsed.insert(1);
+        assert_eq!(visible_rows(8, &folds, &collapsed), vec![0, 1, 4, 5, 6, 7]);
+        collapsed.insert(0);
+        assert_eq!(visible_rows(8, &folds, &collapsed), vec![0]);
     }
 }

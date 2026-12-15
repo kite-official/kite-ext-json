@@ -8,11 +8,13 @@ Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」），原�
 
 输入 `json`（或 `jsoneditor`、`json编辑器`、`json格式化`、`格式化json`、`jsonformat`、`json工具`、`jsongj`、`gj`）回车进入：
 
-- **原生文本编辑器**：行号、语法高亮（Key / 字符串 / 数字 / `true`/`false`/`null`）、选区高亮、光标闪烁、
-  点击定位光标、鼠标滚轮滚动、方向键 / `Shift`+方向键 / `Home` / `End` / `Delete`、`Ctrl+A/C/V/X`；
-- **工具栏**：格式化、压缩、排序（按 Key 递归排序）、转义（转为 JSON 字符串）、去转义、复制、清空，
-  操作结果与解析错误（带行列号）显示在工具栏右侧；
-- **JS 过滤子集预览**：在底部输入过滤表达式，结果会实时显示在上方（只读预览），支持
+- **原生文本编辑器**：行号、代码折叠（行号右侧箭头可折叠/展开，底部可一键折叠全部 / 展开全部）、语法高亮
+  （Key / 字符串 / 数字 / `true`/`false`/`null`）、选区高亮、光标、点击定位光标、鼠标滚轮滚动、
+  方向键 / `Shift`+方向键 / `Home` / `End` / `Delete`、`Ctrl+A/C/V/X`；
+- **底部工具条**（图标按钮，紧凑无圆角）：`{}` 重新格式化、折叠全部、展开全部、去除注释、压缩 JSON 并复制、
+  压缩转义 JSON 并复制、JSON 转 XML 并复制、JSON 转 TypeScript 并复制，操作结果与解析错误（带行列号）
+  以右下角提示条显示；
+- **JS 过滤**：底部灰色输入区输入过滤表达式，结果实时显示在上方（只读预览），支持
   - 路径：`.key.subkey`、`.[0][1]`、`.items[1].val`、`["key"]`
   - 数组方法：`.items.map(x => x.name)`、`.items.filter(x => x.active == true)`、`.length`、`.keys()`、`.values()`
   - 比较条件：`==`、`!=`、`>`、`>=`、`<`、`<=`
@@ -65,8 +67,9 @@ cargo build --workspace
 
 ```text
 Cargo.toml                      包名、cdylib 目标、kite-sdk 路径依赖（../../crates/kite-sdk）
-src/lib.rs                      手写 JSON 解析/格式化/排序/转义、URL 参数解析、JS 过滤子集、
-                                语法高亮与 GPUI 编辑器、export_extension!、kite_extension_input_v1、单元测试
+src/lib.rs                      手写 JSON 解析/格式化/转义、去注释、XML / TypeScript 转换、折叠计算、
+                                URL 参数解析、JS 过滤子集、语法高亮与 GPUI 编辑器、矢量图标绘制、
+                                export_extension!、kite_extension_input_v1、单元测试
 .github/workflows/release.yml   调用 kite-build-actions 构建并发布 DLL
 README.md
 LICENSE
