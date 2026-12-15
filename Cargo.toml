@@ -1,0 +1,16 @@
+[package]
+name = "kite-ext-color"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Kite 示例扩展：色彩编码转换与查看器"
+
+[lib]
+crate-type = ["cdylib"]
+
+# When this repository is built by kite-build-actions it is copied into
+# `extensions/<name>` of a kite checkout, so this path resolves to kite's SDK.
+# See README.md for local development instructions.
+[dependencies]
+kite-sdk = { path = "../../crates/kite-sdk" }
