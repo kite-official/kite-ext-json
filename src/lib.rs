@@ -12,11 +12,11 @@
 //! 这样扩展可以在不升级 ABI 的情况下接收完整的编辑事件。
 
 use kite_sdk::gpui::{
-    App, Bounds, ClickEvent, DispatchPhase, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, LayoutId, LineCap, LineJoin, MouseButton, MouseDownEvent, Path, PathBuilder,
-    PathStyle, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
-    StrokeOptions, Style, TextAlign, TextRun, Window, div, fill, point, prelude::*, px, relative,
-    rgb, rgba, size,
+    App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, LineCap, LineJoin, MouseButton,
+    MouseDownEvent, Path, PathBuilder, PathStyle, Pixels, Point, Rgba, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, StrokeOptions, Style, TextAlign, TextRun, Window, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use kite_sdk::prelude::*;
 use kite_sdk::{Extension, ExtensionHost, export_extension};
@@ -2252,6 +2252,7 @@ struct JsonEditorElement {
 }
 
 struct EditorPrepaint {
+    hitbox: Hitbox,
     shaped: Rc<Vec<Option<ShapedLine>>>,
     numbers: Rc<Vec<Option<ShapedLine>>>,
     caret: Option<kite_sdk::gpui::PaintQuad>,
@@ -2449,7 +2450,9 @@ impl Element for JsonEditorElement {
             let _ = self.entity.update(cx, |ext, _| ext.caret_bounds = Some(rect));
         }
 
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         EditorPrepaint {
+            hitbox,
             shaped: Rc::new(shaped),
             numbers: Rc::new(numbers),
             caret,
@@ -2472,6 +2475,9 @@ impl Element for JsonEditorElement {
         let line_height = px(LINE_HEIGHT);
         let pad_top = px(PAD_TOP);
         let scroll = prepaint.scroll;
+        if self.editable {
+            window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        }
         let shaped = prepaint.shaped.clone();
         let numbers = prepaint.numbers.clone();
 
