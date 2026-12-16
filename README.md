@@ -2,6 +2,12 @@
 
 Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」），原生 Rust + GPUI 实现，无 WebView、无第三方 JSON 依赖。
 
+![JSON 编辑器截图](docs/screenshot.png)
+
+按 `Ctrl + D` 可分离为独立窗口：
+
+![JSON 编辑器独立窗口](docs/detached.png)
+
 ## 扩展功能
 
 ### JSON 编辑器（关键字 `json`）
