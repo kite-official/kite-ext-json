@@ -3500,7 +3500,7 @@ export_extension! {
     extension: JsonExtension,
     id: "kite.json",
     name: "JSON 编辑器",
-    version: "0.1.2",
+    version: "0.1.3",
     author: "Kite",
     description: "JSON 格式化处理：格式化、折叠/展开、去注释、压缩复制、转 XML/TypeScript 与路径过滤",
     icon: "icons/code.svg",
