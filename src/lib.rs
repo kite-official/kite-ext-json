@@ -1,83 +1,283 @@
-//! Kite 扩展：JSON 编辑器（复刻 uTools JSON 编辑器）。
+//! Kite 扩展：JSON 编辑器（复刻旧版 uTools JSON 编辑器）。
 //!
-//! 基于 `kite-sdk` 0.2（插件 ABI v1）与 CPUI 0.4.2 立即模式 UI 重写：
-//! * 多行等宽 `ui.textarea` 编辑 JSON（光标、选区、IME、复制 / 粘贴、撤销与滚动由 CPUI 提供），
-//!   解析错误所在行以背景色标出，并在标题与状态栏显示行列号；
-//! * 工具栏：格式化、去除注释、压缩 JSON 并复制、压缩转义 JSON 并复制、JSON 转 XML 并复制、
-//!   JSON 转 TypeScript 并复制、从剪贴板导入、URL 参数转 JSON；
-//! * JS 风格过滤子集：`.key.subkey`、`.[0][1]`、`.items.map(x => x.name)`、
-//!   `.items.filter(x => x.active == true).length` 等，结果显示为只读预览；
-//! * 自动带入：`json {"a":1}`、`json url a=1&b=2`，或剪贴板中的合法 JSON；
-//!   没有可用输入时载入示例 JSON，用户手动编辑后不再用查询覆盖编辑器内容。
-//!
-//! CPUI 的 `textarea` 只提供按字节区间的背景色高亮（`highlight`），没有按 token 着色的接口，
-//! 所以旧版的语法高亮、行号与代码折叠在这一版被简化为「纯等宽文本 + 错误行高亮」，
-//! 详见 README。
+//! 这是面向 `kite-sdk` 0.2（插件 ABI v1）与 CPUI 0.4.2 的版本，但界面不再使用
+//! `textarea`：整块编辑面板由 `ui.canvas` 自绘，以还原旧版 GPUI 扩展的布局与交互：
+//! * 58px 行号栏、折叠箭头、细竖线、13px 等宽语法着色、选区与琥珀色光标；
+//! * 底部 38px 工具条：`this` + JS 过滤输入框 + 8 个旧版矢量图标按钮；
+//! * 右下角绿色 / 红色提示条，3.2 秒（错误 4.8 秒）后自动消失；
+//! * 点击 / 拖选、方向键、Home / End、PageUp / PageDown、Ctrl+A/C/V/X、撤销 / 重做、
+//!   Enter / Tab、IME 组合输入与滚轮滚动；
+//! * JS 过滤实时切换为只读预览，清空过滤（或点击编辑区）恢复编辑；
+//! * 纯逻辑（着色区间、折叠、光标、选区等）在 `src/editor.rs`，JSON 转换在 `src/json_core.rs`。
 
+mod editor;
 mod json_core;
 
-use cpui::{IconName, Ui};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use cpui::{
+    Color, CursorIcon, FillRule, Font, Key, LineCap, LineJoin, Painter, Path, Rect, Response, Side,
+    Sizing, StrokeStyle, Ui,
+};
+use editor::{
+    Editor, FilterField, LineInfo, TokenKind, build_lines, byte_from_char_index,
+    char_index_from_byte, line_selection_span, locate_line, nearest_boundary, x_positions,
+};
 use json_core::{
-    escape_as_json_string, eval_filter, format_minified, format_pretty, json_to_typescript,
+    Json, escape_as_json_string, eval_filter, format_minified, format_pretty, json_to_typescript,
     json_to_xml, parse_json, strip_json_comments, url_params_to_json,
 };
-use kite_sdk::{export_plugin, HostApi, Plugin, PluginCtx};
+use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin};
 
 // ---------------------------------------------------------------------------
-// Constants
+// Old GPUI palette (dark) and matching light palette
 // ---------------------------------------------------------------------------
 
-const SAMPLE_JSON: &str = r#"{
-  "name": "Kite",
-  "version": "0.2.0",
-  "description": "原生 CPUI 启动器",
-  "extensions": [
-    {
-      "id": "kite.json",
-      "name": "JSON 编辑器",
-      "enabled": true
-    },
-    {
-      "id": "kite.codehelper",
-      "name": "编码小助手",
-      "enabled": true
+const AMBER: u32 = 0xF59E0B;
+
+#[derive(Clone, Copy)]
+struct Palette {
+    editor_bg: Color,
+    bar_bg: Color,
+    filter_bg: Color,
+    icon: Color,
+    icon_hover: Color,
+    icon_active: Color,
+    gutter: Color,
+    gutter_active: Color,
+    fold: Color,
+    gutter_sep: Color,
+    text: Color,
+    accent: Color,
+    success: Color,
+    danger: Color,
+    json_key: Color,
+    json_string: Color,
+    json_number: Color,
+    json_keyword: Color,
+    json_punct: Color,
+    selection: Color,
+    toast_bg: Color,
+    placeholder: Color,
+    filter_text: Color,
+    this_text: Color,
+    separator: Color,
+    border: Color,
+}
+
+impl Palette {
+    fn for_theme(dark: bool) -> Self {
+        if dark {
+            // Every colour below is the exact constant from the old GPUI `lib.rs`.
+            Self {
+                editor_bg: Color::hex(0x1E1E1E),
+                bar_bg: Color::hex(0x303133),
+                filter_bg: Color::hex(0x515151),
+                icon: Color::hex(0xE2E2E2),
+                icon_hover: Color::hex(0x3C3D40),
+                icon_active: Color::hex(0x28292B),
+                gutter: Color::hex(0x858585),
+                gutter_active: Color::hex(0xC6C6C6),
+                fold: Color::hex(0xC5C5C5),
+                gutter_sep: Color::hex(0x2B2B2B),
+                text: Color::hex(0xE6EAF2),
+                accent: Color::hex(AMBER),
+                success: Color::hex(0x34D399),
+                danger: Color::hex(0xFF8A8A),
+                json_key: Color::hex(0x9CDCFE),
+                json_string: Color::hex(0xCE9178),
+                json_number: Color::hex(0xB5CEA8),
+                json_keyword: Color::hex(0x569CD6),
+                json_punct: Color::hex(0xD4D4D4),
+                selection: Color::hex(0x264F78).alpha(0.8),
+                toast_bg: Color::hex(0x252526),
+                placeholder: Color::hex(0xABABAB),
+                filter_text: Color::hex(0xD8D8D8),
+                this_text: Color::hex(0x9B9B9B),
+                separator: Color::hex(0x56575A),
+                border: Color::hex(0x2E2F33),
+            }
+        } else {
+            // The old extension only shipped a dark screenshot; these light colours keep
+            // the same roles and contrast on the light launcher.
+            Self {
+                editor_bg: Color::hex(0xFFFFFF),
+                bar_bg: Color::hex(0xEEF1F6),
+                filter_bg: Color::hex(0xE2E7F0),
+                icon: Color::hex(0x3D4554),
+                icon_hover: Color::hex(0xDCE2EC),
+                icon_active: Color::hex(0xC8D0DE),
+                gutter: Color::hex(0x7C8494),
+                gutter_active: Color::hex(0x303744),
+                fold: Color::hex(0x687181),
+                gutter_sep: Color::hex(0xE4E8EF),
+                text: Color::hex(0x24292F),
+                accent: Color::hex(0xD97706),
+                success: Color::hex(0x0E8A63),
+                danger: Color::hex(0xCF3F45),
+                json_key: Color::hex(0x0451A5),
+                json_string: Color::hex(0xA31515),
+                json_number: Color::hex(0x098658),
+                json_keyword: Color::hex(0x8250DF),
+                json_punct: Color::hex(0x57606A),
+                selection: Color::hex(0xB6D7FF).alpha(0.9),
+                toast_bg: Color::hex(0xF8FAFC),
+                placeholder: Color::hex(0x7A8392),
+                filter_text: Color::hex(0x1F2937),
+                this_text: Color::hex(0x5F697B),
+                separator: Color::hex(0xC6CEDA),
+                border: Color::hex(0xD8DDE7),
+            }
+        }
     }
-  ],
-  "meta": {
-    "stars": 128,
-    "tags": ["launcher", "cpui", "windows"],
-    "maintainer": null
-  }
+
+    fn token(&self, kind: TokenKind) -> Color {
+        match kind {
+            TokenKind::Key => self.json_key,
+            TokenKind::String => self.json_string,
+            TokenKind::Number => self.json_number,
+            TokenKind::Keyword => self.json_keyword,
+            TokenKind::Punct => self.json_punct,
+            TokenKind::Plain => self.text,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout constants (taken from the old GPUI editor)
+// ---------------------------------------------------------------------------
+
+const CARD_RADIUS: f32 = 8.0;
+const LINE_HEIGHT: f32 = 20.0;
+const PAD_TOP: f32 = 6.0;
+/// CPUI paints `Painter::text` with the glyph ink at the given top, whereas
+/// GPUI's old `ShapedLine` added about 5px of leading inside its 20px row.
+/// These offsets reproduce the old screenshot's vertical text placement.
+const CODE_TEXT_DY: f32 = 5.0;
+const NUMBER_TEXT_DY: f32 = 4.0;
+const GUTTER_WIDTH: f32 = 58.0;
+const CODE_LEFT: f32 = 62.0;
+const CODE_FONT_SIZE: f32 = 13.0;
+const NUMBER_FONT_SIZE: f32 = 11.5;
+const BAR_HEIGHT: f32 = 38.0;
+const THIS_WIDTH: f32 = 40.0;
+const ICON_SIZE: f32 = 20.0;
+const ICON_BUTTON_WIDTH: f32 = 36.0;
+const ICON_BUTTON_HEIGHT: f32 = 38.0;
+const SEPARATOR_WIDTH: f32 = 1.0;
+const ICON_SCALE: f32 = 1.22;
+const TOOL_COUNT: usize = 8;
+const TOOLBAR_WIDTH: f32 = TOOL_COUNT as f32 * ICON_BUTTON_WIDTH + SEPARATOR_WIDTH;
+const CODE_RIGHT_PAD: f32 = 8.0;
+const TOAST_DURATION: Duration = Duration::from_millis(3200);
+const TOAST_ERROR_DURATION: Duration = Duration::from_millis(4800);
+const TOAST_HEIGHT: f32 = 33.0;
+
+// ---------------------------------------------------------------------------
+// Sample and copy (same wording as the old GPUI extension)
+// ---------------------------------------------------------------------------
+
+/// The short sample JSON shown in the old screenshots.
+const SAMPLE_JSON: &str = r#"{
+  "name": "kite",
+  "version": "0.3.4",
+  "native": true,
+  "features": [
+    "search",
+    "extensions",
+    "detached-window"
+  ]
 }"#;
 
-const FILTER_PLACEHOLDER: &str = "过滤：.items.filter(x => x.active == true).map(x => x.name)";
-const URL_PLACEHOLDER: &str = "a=1&b=hello+world&user[name]=kite&list[]=x";
-const EDITOR_PLACEHOLDER: &str = "在此粘贴或输入 JSON，例如 {\"a\": 1}";
+const FILTER_PLACEHOLDER: &str = "JS 过滤; 示例 \".key.subkey\"、\"[0][1]\"、\".map(x=>x.val)\"";
 const URL_HINT: &str = "输入 a=1&b=2 形式的 URL 参数后自动转换";
-const HINT: &str = "直接编辑 JSON；工具栏可格式化、去注释、压缩 / 转义复制与转换格式。过滤框支持 .key、[0]、.map(x => x.name)、.filter(x => x.active == true) 与 .length。";
-
-/// 操作结果：(消息, 是否错误)。
-type Notice = (String, bool);
 
 // ---------------------------------------------------------------------------
-// Pure helpers (UI-independent, unit tested)
+// Toolbar model
 // ---------------------------------------------------------------------------
 
-/// 剪贴板 / 查询文本看起来像一段对象或数组 JSON。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolAction {
+    Format,
+    CollapseAll,
+    ExpandAll,
+    StripComments,
+    MinifyCopy,
+    MinifyQuoteCopy,
+    XmlCopy,
+    TsCopy,
+}
+
+const TOOL_ACTIONS: [ToolAction; TOOL_COUNT] = [
+    ToolAction::Format,
+    ToolAction::CollapseAll,
+    ToolAction::ExpandAll,
+    ToolAction::StripComments,
+    ToolAction::MinifyCopy,
+    ToolAction::MinifyQuoteCopy,
+    ToolAction::XmlCopy,
+    ToolAction::TsCopy,
+];
+
+impl ToolAction {
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Format => "格式化 JSON（2 空格缩进）",
+            Self::CollapseAll => "折叠全部",
+            Self::ExpandAll => "展开全部",
+            Self::StripComments => "去除注释并格式化",
+            Self::MinifyCopy => "压缩 JSON 并复制",
+            Self::MinifyQuoteCopy => "压缩转义 JSON 并复制",
+            Self::XmlCopy => "转换为 XML 并复制",
+            Self::TsCopy => "转换为 TypeScript 并复制",
+        }
+    }
+}
+
+fn icon_button_left(index: usize, width: f32) -> f32 {
+    width - TOOLBAR_WIDTH
+        + index as f32 * ICON_BUTTON_WIDTH
+        + if index >= 4 { SEPARATOR_WIDTH } else { 0.0 }
+}
+
+fn toolbar_left(width: f32) -> f32 {
+    width - TOOLBAR_WIDTH
+}
+
+fn icon_at(x: f32, y: f32, width: f32, height: f32) -> Option<ToolAction> {
+    let bar_top = height - BAR_HEIGHT;
+    if x < 0.0 || x >= width || y < bar_top || y >= height {
+        return None;
+    }
+    let rel = x - toolbar_left(width);
+    for (index, action) in TOOL_ACTIONS.iter().enumerate() {
+        let left =
+            index as f32 * ICON_BUTTON_WIDTH + if index >= 4 { SEPARATOR_WIDTH } else { 0.0 };
+        if rel >= left && rel < left + ICON_BUTTON_WIDTH {
+            return Some(*action);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers shared with tests (auto content, filter, clipboard)
+// ---------------------------------------------------------------------------
+
 fn looks_like_json(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with('{') || trimmed.starts_with('[')) && parse_json(trimmed).is_ok()
 }
 
-/// 看起来像 `a=1&b=2` 形式的 URL 参数（单行且含 `=`）。
+#[cfg(test)]
 fn looks_like_query(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.contains('=') && !trimmed.contains('\n')
 }
 
 /// `json url a=1&b=2` 的 `url` 子模式：返回参数部分（可能为空串）。
-///
-/// 接受 `url a=1`、`url: a=1`、`url=a=1`，大小写不敏感；`urlfoo` 不算。
 fn url_submode(query: &str) -> Option<&str> {
     let trimmed = query.trim_start();
     let head = trimmed.get(..3)?;
@@ -93,12 +293,12 @@ fn url_submode(query: &str) -> Option<&str> {
     }
 }
 
-fn parse_error_notice(error: &json_core::JsonError) -> Notice {
+fn parse_error_notice(error: &json_core::JsonError) -> (String, bool) {
     (format!("JSON 解析失败：{}", error.display()), true)
 }
 
 /// 按查询文本载入内容：`url ...` 子模式或 JSON。
-fn load_from_query(query: &str) -> (String, Option<Notice>) {
+fn load_from_query(query: &str) -> (String, Option<(String, bool)>) {
     let query = query.trim();
     if let Some(source) = url_submode(query) {
         let source = source.trim();
@@ -110,7 +310,10 @@ fn load_from_query(query: &str) -> (String, Option<Notice>) {
                 format_pretty(&value, 2),
                 Some((format!("已转换 {count} 个 URL 参数"), false)),
             ),
-            Err(error) => (source.to_string(), Some((format!("URL 参数解析失败：{error}"), true))),
+            Err(error) => (
+                source.to_string(),
+                Some((format!("URL 参数解析失败：{error}"), true)),
+            ),
         };
     }
     match parse_json(query) {
@@ -123,8 +326,8 @@ fn load_from_query(query: &str) -> (String, Option<Notice>) {
 }
 
 /// 第一帧的初始内容：查询文本（JSON / `url` 子模式）优先，其次剪贴板里的合法 JSON，
-/// 否则载入示例。
-fn initial_content(query: &str, clipboard: Option<&str>) -> (String, Option<Notice>) {
+/// 否则载入旧版示例。
+fn initial_content(query: &str, clipboard: Option<&str>) -> (String, Option<(String, bool)>) {
     if !query.trim().is_empty() {
         return load_from_query(query);
     }
@@ -132,7 +335,10 @@ fn initial_content(query: &str, clipboard: Option<&str>) -> (String, Option<Noti
         let text = clip.trim();
         if looks_like_json(text) {
             return (
-                format_pretty(&parse_json(text).expect("looks_like_json already parsed"), 2),
+                format_pretty(
+                    &parse_json(text).expect("looks_like_json already parsed"),
+                    2,
+                ),
                 Some(("已从剪贴板载入并格式化 JSON".to_string(), false)),
             );
         }
@@ -140,8 +346,29 @@ fn initial_content(query: &str, clipboard: Option<&str>) -> (String, Option<Noti
     (SAMPLE_JSON.to_string(), None)
 }
 
-/// 「从剪贴板导入」按钮：接受 JSON，也接受 URL 参数；否则给出错误说明。
-fn import_text(text: &str) -> Result<(String, Notice), Notice> {
+/// 压缩后转义成 JSON 字符串内容（去掉最外层引号）。
+fn minify_escaped(value: &Json) -> String {
+    let quoted = escape_as_json_string(&format_minified(value));
+    quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(&quoted)
+        .to_string()
+}
+
+/// 计算过滤预览：成功时为格式化后的结果，失败时为面向用户的错误文本。
+fn filter_result(text: &str, filter: &str) -> Result<String, String> {
+    let value = parse_json(text).map_err(|error| format!("JSON 解析失败：{}", error.display()))?;
+    let picked =
+        eval_filter(&value, filter.trim()).map_err(|error| format!("过滤失败：{error}"))?;
+    Ok(format_pretty(&picked, 2))
+}
+
+// These helpers belonged to the previous CPUI migration. They are kept (and
+// covered by the original tests) even though the restored old toolbar no
+// longer has a separate "import clipboard" button.
+#[cfg(test)]
+fn import_text(text: &str) -> Result<(String, (String, bool)), (String, bool)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(("剪贴板为空或不可用".to_string(), true));
@@ -167,23 +394,16 @@ fn import_text(text: &str) -> Result<(String, Notice), Notice> {
                     )),
                 }
             } else {
-                Err((format!("剪贴板内容不是合法 JSON：{}", error.display()), true))
+                Err((
+                    format!("剪贴板内容不是合法 JSON：{}", error.display()),
+                    true,
+                ))
             }
         }
     }
 }
 
-/// 压缩后转义成 JSON 字符串内容（去掉最外层引号）。
-fn minify_escaped(value: &json_core::Json) -> String {
-    let quoted = escape_as_json_string(&format_minified(value));
-    quoted
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or(&quoted)
-        .to_string()
-}
-
-/// `line`（1 起）在 `text` 中的字节范围；不存在时返回 `None`。
+#[cfg(test)]
 fn line_byte_range(text: &str, line: usize) -> Option<(usize, usize)> {
     if line == 0 {
         return None;
@@ -202,7 +422,7 @@ fn line_byte_range(text: &str, line: usize) -> Option<(usize, usize)> {
     (current == line).then_some((line_start, text.len()))
 }
 
-/// 字节偏移（会夹到字符边界）对应的 (行, 列)，均从 1 起。
+#[cfg(test)]
 fn line_col_at(text: &str, offset: usize) -> (usize, usize) {
     let mut offset = offset.min(text.len());
     while offset > 0 && !text.is_char_boundary(offset) {
@@ -221,85 +441,131 @@ fn line_col_at(text: &str, offset: usize) -> (usize, usize) {
     (line, col)
 }
 
-/// 计算过滤预览：成功时为格式化后的结果，失败时为面向用户的错误文本。
-fn filter_result(text: &str, filter: &str) -> Result<String, String> {
-    let value = parse_json(text).map_err(|error| format!("JSON 解析失败：{}", error.display()))?;
-    let picked = eval_filter(&value, filter.trim()).map_err(|error| format!("过滤失败：{error}"))?;
-    Ok(format_pretty(&picked, 2))
-}
-
 // ---------------------------------------------------------------------------
 // Plugin state
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum ToolAction {
-    Format,
-    StripComments,
-    MinifyCopy,
-    MinifyQuoteCopy,
-    XmlCopy,
-    TsCopy,
-    ImportClipboard,
-    ToggleUrl,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Editor,
+    Filter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    Editor { anchor: usize },
+    Filter,
+    Icon(ToolAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Notice {
+    message: String,
+    kind: NoticeKind,
+    shown_at: Instant,
+}
+
+impl Notice {
+    fn duration(&self) -> Duration {
+        match self.kind {
+            NoticeKind::Success => TOAST_DURATION,
+            NoticeKind::Error => TOAST_ERROR_DURATION,
+        }
+    }
 }
 
 struct JsonPlugin {
-    /// 编辑器文本。
-    text: String,
-    /// 过滤表达式（单行输入框）。
-    filter: String,
-    /// 最近一次操作的结果。
+    editor: Editor,
+    filter: FilterField,
+    focus: Focus,
     notice: Option<Notice>,
-    /// 第一帧是否已经初始化。
     initialized: bool,
-    /// 上一帧看到的 `ctx.query()`。
     last_query: String,
     /// 编辑器内容仍是程序载入的、用户还没有手动改过；此时查询文本变化会重新载入。
-    /// 用户一旦在编辑器里输入（`changed()`）或执行工具栏转换，就置为 false，不再覆盖。
     pristine: bool,
-    /// URL 参数输入面板是否展开。
-    url_panel: bool,
-    url_input: String,
-    /// 下一帧把焦点交给 URL 输入框。
-    focus_url: bool,
-    /// 本帧渲染完编辑器后把焦点还给编辑器。
-    focus_editor: bool,
-    /// 本帧渲染完编辑器后把光标放到这个字节位置。
-    pending_caret: Option<usize>,
-    /// 过滤预览缓存：文本 / 过滤表达式的修订号 + 结果。
-    preview: String,
+    /// 第一帧请求把键盘焦点交给自绘画布。
+    want_focus: bool,
+    press: Option<Press>,
+    scroll_accum: f32,
+    last_rect: Rect,
+    /// Last filter error shown in the toast. Keeping it lets a persistent
+    /// read-only error preview re-render without resetting the toast timer.
     preview_error: Option<String>,
-    preview_key: (u64, u64),
-    text_rev: u64,
-    filter_rev: u64,
+}
+
+fn empty_rect() -> Rect {
+    Rect::new(0.0, 0.0, 0.0, 0.0)
 }
 
 impl JsonPlugin {
     fn fresh() -> Self {
         Self {
-            text: String::new(),
-            filter: String::new(),
+            editor: Editor::new(""),
+            filter: FilterField::default(),
+            focus: Focus::Editor,
             notice: None,
             initialized: false,
             last_query: String::new(),
             pristine: true,
-            url_panel: false,
-            url_input: String::new(),
-            focus_url: false,
-            focus_editor: false,
-            pending_caret: None,
-            preview: String::new(),
+            want_focus: true,
+            press: None,
+            scroll_accum: 0.0,
+            last_rect: empty_rect(),
             preview_error: None,
-            preview_key: (0, 0),
-            text_rev: 0,
-            filter_rev: 0,
         }
     }
 
-    fn bump_text(&mut self, text: String) {
-        self.text = text;
-        self.text_rev = self.text_rev.wrapping_add(1);
+    fn set_notice(&mut self, message: impl Into<String>, is_error: bool) {
+        self.notice = Some(Notice {
+            message: message.into(),
+            kind: if is_error {
+                NoticeKind::Error
+            } else {
+                NoticeKind::Success
+            },
+            shown_at: Instant::now(),
+        });
+    }
+
+    fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    fn tick_notice(&mut self) {
+        if let Some(notice) = &self.notice
+            && notice.shown_at.elapsed() >= notice.duration()
+        {
+            self.notice = None;
+        }
+    }
+
+    /// Turn a newly appearing filter error into a normal, auto-dismissing
+    /// error toast. The same error is only announced once; fixing or clearing
+    /// the filter clears the matching toast (though typing already cleared it).
+    fn sync_preview_error(&mut self, preview: &Option<Result<String, String>>) {
+        match preview {
+            Some(Err(error)) => {
+                if self.preview_error.as_deref() != Some(error.as_str()) {
+                    self.preview_error = Some(error.clone());
+                    self.set_notice(error.clone(), true);
+                }
+            }
+            _ => {
+                if let Some(previous) = self.preview_error.take()
+                    && self.notice.as_ref().is_some_and(|notice| {
+                        notice.kind == NoticeKind::Error && notice.message == previous
+                    })
+                {
+                    self.notice = None;
+                }
+            }
+        }
     }
 
     /// 第一帧载入初始内容；之后仅在编辑器从未被用户修改过时，跟随查询文本重新载入
@@ -314,9 +580,23 @@ impl JsonPlugin {
                 None
             };
             let (text, notice) = initial_content(query, clipboard.as_deref());
-            self.bump_text(text);
-            self.notice = notice;
-            self.pending_caret = Some(0);
+            self.editor.reset(text, 0);
+            self.filter = FilterField::default();
+            self.focus = Focus::Editor;
+            self.pristine = true;
+            self.want_focus = true;
+            self.press = None;
+            self.scroll_accum = 0.0;
+            self.preview_error = None;
+            self.notice = notice.map(|(message, is_error)| Notice {
+                message,
+                kind: if is_error {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Success
+                },
+                shown_at: Instant::now(),
+            });
             return;
         }
         if query == self.last_query {
@@ -325,443 +605,676 @@ impl JsonPlugin {
         self.last_query = query.to_string();
         if self.pristine && !query.trim().is_empty() {
             let (text, notice) = load_from_query(query);
-            self.bump_text(text);
-            self.notice = notice;
-            self.pending_caret = Some(0);
+            self.editor.reset(text, 0);
+            self.filter = FilterField::default();
+            self.focus = Focus::Editor;
+            self.want_focus = true;
+            self.press = None;
+            self.scroll_accum = 0.0;
+            self.preview_error = None;
+            self.notice = notice.map(|(message, is_error)| Notice {
+                message,
+                kind: if is_error {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Success
+                },
+                shown_at: Instant::now(),
+            });
         }
     }
 
-    /// 若文本 / 过滤表达式有变化，重新计算过滤预览。
-    fn refresh_preview(&mut self) {
-        let key = (self.text_rev, self.filter_rev);
-        if self.preview_key == key {
-            return;
-        }
-        self.preview_key = key;
-        match filter_result(&self.text, &self.filter) {
-            Ok(text) => {
-                self.preview = text;
-                self.preview_error = None;
-            }
-            Err(error) => {
-                self.preview.clear();
-                self.preview_error = Some(error);
-            }
-        }
-    }
-
-    fn format(&mut self) {
-        match parse_json(&self.text) {
-            Ok(value) => {
-                self.bump_text(format_pretty(&value, 2));
-                self.pristine = false;
-                self.pending_caret = Some(0);
-                self.notice = Some(("已格式化 JSON（2 空格缩进）".to_string(), false));
-            }
-            Err(error) => self.notice = Some(parse_error_notice(&error)),
-        }
-    }
-
-    fn strip_comments(&mut self) {
-        let stripped = strip_json_comments(&self.text);
-        self.pristine = false;
-        match parse_json(&stripped) {
-            Ok(value) => {
-                self.bump_text(format_pretty(&value, 2));
-                self.pending_caret = Some(0);
-                self.notice = Some(("已去除注释并格式化".to_string(), false));
-            }
-            Err(error) => {
-                self.bump_text(stripped);
-                self.notice = Some(parse_error_notice(&error));
-            }
-        }
-    }
-
-    fn copy_with(
+    fn copy_with<F: FnOnce(&Json) -> String>(
         &mut self,
-        ctx: &PluginCtx<'_>,
+        ui: &mut Ui<'_>,
         ok_message: &str,
-        render: impl FnOnce(&json_core::Json) -> String,
+        render: F,
     ) {
-        match parse_json(&self.text) {
+        match parse_json(&self.editor.text) {
             Ok(value) => {
                 let content = render(&value);
-                self.notice = Some((
-                    format!("{ok_message}（{} 字符）", content.chars().count()),
-                    false,
-                ));
-                ctx.copy_text(&content);
+                ui.copy_text(content);
+                self.set_notice(ok_message, false);
             }
-            Err(error) => self.notice = Some(parse_error_notice(&error)),
+            Err(error) => self.set_notice(parse_error_notice(&error).0, true),
         }
     }
 
-    fn import_clipboard(&mut self, ui: &Ui<'_>) {
-        match ui.clipboard_text() {
-            Some(clip) => match import_text(&clip) {
-                Ok((text, notice)) => {
-                    self.bump_text(text);
-                    self.pristine = false;
-                    self.pending_caret = Some(0);
-                    self.notice = Some(notice);
-                }
-                Err(notice) => self.notice = Some(notice),
-            },
-            None => self.notice = Some(("无法读取剪贴板（为空或不可用）".to_string(), true)),
-        }
-    }
-
-    /// 把 URL 面板里的参数转成 JSON；成功返回 `true`。
-    fn apply_url_input(&mut self) -> bool {
-        let source = self.url_input.trim();
-        if source.is_empty() {
-            self.notice = Some((URL_HINT.to_string(), true));
-            return false;
-        }
-        match url_params_to_json(source) {
-            Ok((value, count)) => {
-                self.bump_text(format_pretty(&value, 2));
-                self.pristine = false;
-                self.pending_caret = Some(0);
-                self.url_panel = false;
-                self.notice = Some((format!("已转换 {count} 个 URL 参数为 JSON"), false));
-                true
-            }
-            Err(error) => {
-                self.notice = Some((format!("URL 参数解析失败：{error}"), true));
-                false
-            }
-        }
-    }
-
-    fn run_action(&mut self, action: ToolAction, ui: &mut Ui<'_>, ctx: &PluginCtx<'_>) {
-        self.focus_editor = true;
+    /// Execute one of the eight bottom toolbar operations. The order and the
+    /// success / error messages follow the old GPUI `run_tool`.
+    fn run_tool(&mut self, action: ToolAction, ui: &mut Ui<'_>) {
+        self.pristine = false;
+        self.scroll_accum = 0.0;
         match action {
-            ToolAction::Format => self.format(),
-            ToolAction::StripComments => self.strip_comments(),
-            ToolAction::MinifyCopy => self.copy_with(ctx, "已复制压缩 JSON", format_minified),
-            ToolAction::MinifyQuoteCopy => {
-                self.copy_with(ctx, "已复制压缩转义 JSON", minify_escaped)
-            }
-            ToolAction::XmlCopy => self.copy_with(ctx, "已复制转换的 XML", json_to_xml),
-            ToolAction::TsCopy => {
-                self.copy_with(ctx, "已复制转换的 TypeScript", json_to_typescript)
-            }
-            ToolAction::ImportClipboard => self.import_clipboard(ui),
-            ToolAction::ToggleUrl => {
-                self.url_panel = !self.url_panel;
-                if self.url_panel {
-                    self.focus_url = true;
-                    // Keep the keyboard in the URL field that is about to appear.
-                    self.focus_editor = false;
-                    self.notice = None;
+            ToolAction::Format => match parse_json(&self.editor.text) {
+                Ok(value) => {
+                    self.editor.replace_with(format_pretty(&value, 2));
+                    self.set_notice("已格式化 JSON", false);
                 }
+                Err(error) => self.set_notice(parse_error_notice(&error).0, true),
+            },
+            ToolAction::CollapseAll => {
+                self.editor.collapse_all();
+                self.focus = Focus::Editor;
+                self.clear_notice();
+            }
+            ToolAction::ExpandAll => {
+                self.editor.expand_all();
+                self.focus = Focus::Editor;
+                self.clear_notice();
+            }
+            ToolAction::StripComments => {
+                let stripped = strip_json_comments(&self.editor.text);
+                match parse_json(&stripped) {
+                    Ok(value) => {
+                        self.editor.replace_with(format_pretty(&value, 2));
+                        self.set_notice("已去除注释", false);
+                    }
+                    Err(error) => {
+                        self.editor.replace_with(stripped);
+                        self.set_notice(parse_error_notice(&error).0, true);
+                    }
+                }
+            }
+            ToolAction::MinifyCopy => {
+                self.copy_with(ui, "已复制压缩 JSON", format_minified);
+            }
+            ToolAction::MinifyQuoteCopy => {
+                self.copy_with(ui, "已复制压缩转义 JSON", minify_escaped);
+            }
+            ToolAction::XmlCopy => {
+                self.copy_with(ui, "已复制转换 XML", json_to_xml);
+            }
+            ToolAction::TsCopy => {
+                self.copy_with(ui, "已复制转换 TypeScript", json_to_typescript);
             }
         }
     }
 
-    fn body(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx<'_>) {
-        let theme = ui.theme();
-        let filter_active = !self.filter.trim().is_empty();
-        if filter_active {
-            self.refresh_preview();
+    /// Byte offset in the filter for a pointer x (local to the card).
+    fn filter_char_at(&self, metrics: &PaintMetrics, x: f32) -> usize {
+        if metrics.filter_xs.is_empty() {
+            return 0;
         }
-        let preview_ok = filter_active && self.preview_error.is_none();
-        let doc_error = if self.text.trim().is_empty() {
+        let rel = x - (metrics.filter_x + 8.0);
+        nearest_boundary(&metrics.filter_xs, rel).min(metrics.filter_visible_chars)
+    }
+
+    /// Byte offset in the editable document for a click. `None` for clicks in
+    /// the gutter or above the first row; clicks below the last visible row go
+    /// to the end of the document (old `click_editor_end`).
+    fn editor_offset_at(&self, metrics: &PaintMetrics, x: f32, y: f32) -> Option<usize> {
+        if y < 0.0 || y >= metrics.editor_h || x < CODE_LEFT {
+            return None;
+        }
+        let row = ((y - PAD_TOP) / LINE_HEIGHT).floor();
+        if row < 0.0 {
+            return None;
+        }
+        let row = row as usize;
+        if row >= metrics.display_rows.len() {
+            return Some(self.editor.text.len());
+        }
+        self.editor_offset_in_row(metrics, row, x)
+    }
+
+    /// Like `editor_offset_at`, but clamps the pointer into the editor area so
+    /// a drag can select past the right edge or the last row.
+    fn editor_offset_at_clamped(&self, metrics: &PaintMetrics, x: f32, y: f32) -> usize {
+        let max_y = (metrics.editor_h - 0.01).max(0.0);
+        let y = y.clamp(0.0, max_y);
+        let x = x.max(CODE_LEFT);
+        let row = (((y - PAD_TOP) / LINE_HEIGHT).floor().max(0.0)) as usize;
+        if row >= metrics.display_rows.len() {
+            return self.editor.text.len();
+        }
+        self.editor_offset_in_row(metrics, row, x)
+            .unwrap_or(self.editor.text.len())
+    }
+
+    fn editor_offset_in_row(&self, metrics: &PaintMetrics, row: usize, x: f32) -> Option<usize> {
+        let xs = metrics.row_x.get(row)?;
+        let orig = *metrics.display_rows.get(row)?;
+        let line = self.editor.lines.get(orig)?;
+        let char_idx = nearest_boundary(xs, (x - CODE_LEFT).max(0.0));
+        let byte = byte_from_char_index(&line.text, char_idx);
+        Some(line.start + byte)
+    }
+
+    fn fold_line_at(&self, metrics: &PaintMetrics, x: f32, y: f32) -> Option<usize> {
+        if x < GUTTER_WIDTH - 22.0 || x >= GUTTER_WIDTH || y < 0.0 || y >= metrics.editor_h {
+            return None;
+        }
+        let row = ((y - PAD_TOP) / LINE_HEIGHT).floor();
+        if row < 0.0 {
+            return None;
+        }
+        let orig = *metrics.display_rows.get(row as usize)?;
+        matches!(self.editor.folds.get(orig), Some(Some(_))).then_some(orig)
+    }
+
+    /// Keyboard handling for the focused canvas. Returns whether anything
+    /// changed (so the caller requests another frame).
+    fn handle_keys(
+        &mut self,
+        ui: &mut Ui<'_>,
+        resp: &Response,
+        page_rows: usize,
+        shift: bool,
+    ) -> bool {
+        if self.focus == Focus::Filter {
+            return self.handle_filter_keys(ui, resp, shift);
+        }
+
+        // The old `on_input_event` cleared the filter for any editor key.
+        let mut changed = false;
+        if !self.filter.text.is_empty() {
+            self.filter.clear();
+            changed = true;
+        }
+
+        if ui.key_pressed_on(resp, Key::SelectAll) {
+            self.editor.select_all();
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Copy) {
+            let content = self
+                .editor
+                .selected_text()
+                .map(str::to_string)
+                .or_else(|| (!self.editor.text.is_empty()).then(|| self.editor.text.clone()));
+            if let Some(content) = content {
+                ui.copy_text(content);
+                self.set_notice("已复制到剪贴板", false);
+            }
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Cut) {
+            if let Some((start, end)) = self.editor.selection() {
+                let content = self.editor.text[start..end].to_string();
+                ui.copy_text(content);
+                self.editor.backspace();
+                self.pristine = false;
+                self.set_notice("已剪切到剪贴板", false);
+            }
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Undo) {
+            if self.editor.undo() {
+                self.pristine = false;
+                self.clear_notice();
+                return true;
+            }
+            return changed;
+        }
+        if ui.key_pressed_on(resp, Key::Redo) {
+            if self.editor.redo() {
+                self.pristine = false;
+                self.clear_notice();
+                return true;
+            }
+            return changed;
+        }
+
+        if ui.key_pressed_on(resp, Key::Left) || ui.key_pressed_on(resp, Key::WordLeft) {
+            self.editor.move_left(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Right) || ui.key_pressed_on(resp, Key::WordRight) {
+            self.editor.move_right(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Up) {
+            self.editor.move_vertical(-1, shift, page_rows);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Down) {
+            self.editor.move_vertical(1, shift, page_rows);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::PageUp) {
+            self.editor.move_page(-1, shift, page_rows);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::PageDown) {
+            self.editor.move_page(1, shift, page_rows);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Home) {
+            self.editor.move_home(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::End) {
+            self.editor.move_end(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Backspace) {
+            self.clear_notice();
+            if self.editor.backspace() {
+                self.pristine = false;
+                return true;
+            }
+            return changed;
+        }
+        if ui.key_pressed_on(resp, Key::Delete) {
+            self.clear_notice();
+            if self.editor.delete_forward() {
+                self.pristine = false;
+                return true;
+            }
+            return changed;
+        }
+        if ui.key_pressed_on(resp, Key::Enter) {
+            self.clear_notice();
+            self.editor.insert("\n");
+            self.pristine = false;
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Tab) {
+            self.clear_notice();
+            self.editor.insert("  ");
+            self.pristine = false;
+            return true;
+        }
+        changed
+    }
+
+    fn handle_filter_keys(&mut self, ui: &mut Ui<'_>, resp: &Response, shift: bool) -> bool {
+        if ui.key_pressed_on(resp, Key::SelectAll) {
+            self.filter.select_all();
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Copy) {
+            let content = self
+                .filter
+                .selected_text()
+                .map(str::to_string)
+                .or_else(|| (!self.filter.text.is_empty()).then(|| self.filter.text.clone()));
+            if let Some(content) = content {
+                ui.copy_text(content);
+                self.set_notice("已复制过滤表达式", false);
+            }
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Cut) {
+            if let Some(cut) = self.filter.cut() {
+                ui.copy_text(cut);
+                self.set_notice("已剪切过滤表达式", false);
+                if self.filter.text.is_empty() {
+                    self.focus = Focus::Editor;
+                }
+            }
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Left) || ui.key_pressed_on(resp, Key::WordLeft) {
+            self.filter.move_left(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Right) || ui.key_pressed_on(resp, Key::WordRight) {
+            self.filter.move_right(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Home) {
+            self.filter.move_home(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::End) {
+            self.filter.move_end(shift);
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Backspace) {
+            let changed = self.filter.backspace();
+            if changed {
+                self.clear_notice();
+            }
+            if self.filter.text.is_empty() {
+                self.focus = Focus::Editor;
+                return true;
+            }
+            return changed;
+        }
+        if ui.key_pressed_on(resp, Key::Delete) {
+            let changed = self.filter.delete_forward();
+            if changed {
+                self.clear_notice();
+            }
+            return changed;
+        }
+        if ui.key_pressed_on(resp, Key::Enter) {
+            self.focus = Focus::Editor;
+            self.clear_notice();
+            return true;
+        }
+        if ui.key_pressed_on(resp, Key::Tab) {
+            self.filter.insert("  ");
+            return true;
+        }
+        false
+    }
+
+    fn body(&mut self, ui: &mut Ui<'_>) {
+        self.tick_notice();
+
+        let pointer = ui.input().pointer;
+        let input_pressed = ui.input().pressed;
+        let input_released = ui.input().released;
+        let input_down = ui.input().down;
+        let shift = ui.input().shift;
+        let scroll_delta = ui.input().scroll;
+        let preedit = ui.input().preedit.clone();
+        let palette = Palette::for_theme(ui.theme().is_dark());
+        let old_scroll = self.editor.scroll;
+        let press_for_paint = self.press;
+        let hover_icon_for_paint = local_pointer(self.last_rect, pointer)
+            .and_then(|(x, y)| icon_at(x, y, self.last_rect.w, self.last_rect.h));
+        let pressed_icon = if input_down {
+            match press_for_paint {
+                Some(Press::Icon(action)) => Some(action),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // ---- Paint the whole card (editor + bottom bar + toast) -------------
+        let filter_trimmed = self.filter.text.trim();
+        let preview_result = if filter_trimmed.is_empty() {
             None
         } else {
-            parse_json(&self.text).err()
+            Some(filter_result(&self.editor.text, filter_trimmed))
         };
-        let error_range = doc_error
-            .as_ref()
-            .and_then(|error| line_byte_range(&self.text, error.line))
-            .filter(|(start, end)| end > start);
-
-        // ---- Header: title + validity badge --------------------------------
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.heading("JSON 编辑器");
-            ui.spacer();
-            match &doc_error {
-                Some(error) => {
-                    ui.icon(IconName::Warning)
-                        .size(15.0)
-                        .text_color(theme.danger);
-                    ui.text(format_args!(
-                        "解析错误 · 第 {} 行，第 {} 列",
-                        error.line, error.col
-                    ))
-                    .text_sm()
-                    .text_color(theme.danger);
-                }
-                None => {
-                    ui.icon(IconName::Success)
-                        .size(15.0)
-                        .text_color(theme.success);
-                    ui.text(if self.text.trim().is_empty() {
-                        "等待输入"
-                    } else {
-                        "JSON 有效"
-                    })
-                    .text_sm()
-                    .text_color(theme.success);
-                }
-            }
-        });
-        ui.text(HINT).text_sm().muted();
-
-        // ---- Toolbar -------------------------------------------------------
-        let mut chosen: Option<ToolAction> = None;
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.row().w_fill().flex_wrap().gap_x(6).gap_y(6).children(|ui| {
-                if ui
-                    .button("格式化")
-                    .primary()
-                    .small()
-                    .icon(IconName::Format)
-                    .tooltip("格式化 JSON（2 空格缩进）")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::Format);
-                }
-                if ui
-                    .button("去注释")
-                    .small()
-                    .icon(IconName::Eraser)
-                    .tooltip("移除字符串之外的 // 与 /* */ 注释并格式化")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::StripComments);
-                }
-                if ui
-                    .button("压缩并复制")
-                    .small()
-                    .icon(IconName::Copy)
-                    .tooltip("压缩为单行 JSON 并复制到剪贴板")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::MinifyCopy);
-                }
-                if ui
-                    .button("转义复制")
-                    .small()
-                    .icon(IconName::Code)
-                    .tooltip("压缩后转义为 JSON 字符串内容并复制")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::MinifyQuoteCopy);
-                }
-                if ui
-                    .button("转 XML")
-                    .small()
-                    .icon(IconName::AngleBrackets)
-                    .tooltip("转换 JSON 为 XML 并复制")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::XmlCopy);
-                }
-                if ui
-                    .button("转 TypeScript")
-                    .small()
-                    .icon(IconName::FileCode)
-                    .tooltip("根据 JSON 生成 TypeScript 接口并复制")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::TsCopy);
-                }
-            });
-            ui.row().w_fill().flex_wrap().gap_x(6).gap_y(6).children(|ui| {
-                if ui
-                    .button("从剪贴板导入")
-                    .small()
-                    .icon(IconName::Clipboard)
-                    .tooltip("读取剪贴板中的 JSON（或 URL 参数）并载入编辑器")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::ImportClipboard);
-                }
-                if ui
-                    .button("URL 参数 → JSON")
-                    .small()
-                    .icon(IconName::FileJson)
-                    .tooltip("把 a=1&b=2 形式的 URL 参数转换为 JSON")
-                    .clicked()
-                {
-                    chosen = Some(ToolAction::ToggleUrl);
-                }
-            });
-        });
-        if let Some(action) = chosen {
-            self.run_action(action, ui, &*ctx);
-        }
-
-        // ---- URL params panel ---------------------------------------------
-        if self.url_panel {
-            let mut convert = false;
-            let mut close = false;
-            ui.row()
-                .w_fill()
-                .items_center()
-                .gap(6)
-                .p(8)
-                .bg(theme.muted)
-                .rounded_sm()
-                .children(|ui| {
-                    ui.icon(IconName::FileJson)
-                        .size(15.0)
-                        .text_color(theme.muted_foreground);
-                    let input = ui
-                        .text_input(&mut self.url_input)
-                        .placeholder(URL_PLACEHOLDER)
-                        .mono()
-                        .small()
-                        .w_fill();
-                    let resp = input.response();
-                    if self.focus_url {
-                        ui.focus(&resp);
-                        self.focus_url = false;
+        self.sync_preview_error(&preview_result);
+        let (resp, metrics) = {
+            let (display_lines, display_rows, editable): (Cow<'_, [LineInfo]>, Vec<usize>, bool) =
+                match &preview_result {
+                    Some(Ok(formatted)) => {
+                        let lines = build_lines(formatted);
+                        let rows = (0..lines.len()).collect();
+                        (Cow::Owned(lines), rows, false)
                     }
-                    if resp.submitted() {
-                        convert = true;
+                    Some(Err(_)) => {
+                        let rows = (0..self.editor.lines.len()).collect();
+                        (Cow::Borrowed(&self.editor.lines), rows, false)
                     }
-                    if ui.button("转为 JSON").primary().small().clicked() {
-                        convert = true;
+                    None => {
+                        let rows = self.editor.rows();
+                        (Cow::Borrowed(&self.editor.lines), rows, true)
                     }
-                    if ui.button("关闭").ghost().small().clicked() {
-                        close = true;
-                    }
-                });
-            if convert {
-                if self.apply_url_input() {
-                    self.focus_editor = true;
-                } else {
-                    self.focus_url = true;
-                }
-            } else if close {
-                self.url_panel = false;
-                self.focus_editor = true;
-            }
-        }
-
-        // ---- Filter row ----------------------------------------------------
-        ui.row().w_fill().items_center().gap(6).children(|ui| {
-            ui.icon(IconName::Filter)
-                .size(14.0)
-                .text_color(theme.muted_foreground);
-            let resp = ui
-                .text_input(&mut self.filter)
-                .placeholder(FILTER_PLACEHOLDER)
-                .mono()
-                .small()
-                .w_fill()
-                .clearable()
-                .response();
-            if resp.changed() {
-                self.filter_rev = self.filter_rev.wrapping_add(1);
-                self.notice = None;
-                if self.filter.trim().is_empty() {
-                    // The filter was cleared: give the keyboard back to the editor.
-                    self.focus_editor = true;
-                }
-            }
-        });
-
-        // ---- Editor / read-only filter preview -----------------------------
-        let caret_at: Option<usize>;
-        if preview_ok {
-            let resp = ui
-                .textarea(&mut self.preview)
-                .read_only()
-                .mono()
-                .no_wrap()
-                .h_fill()
-                .placeholder("过滤结果")
-                .response();
-            caret_at = ui.text_selection(&resp).map(|selection| selection.caret);
-        } else {
-            let mut area = ui
-                .textarea(&mut self.text)
-                .mono()
-                .no_wrap()
-                .h_fill()
-                .autofocus()
-                .placeholder(EDITOR_PLACEHOLDER);
-            if let Some((start, end)) = error_range {
-                area = area.highlight(start..end, theme.danger.alpha(0.22));
-            }
-            let resp = area.response();
-            if resp.changed() {
-                self.text_rev = self.text_rev.wrapping_add(1);
-                self.pristine = false;
-                self.notice = None;
-            }
-            if std::mem::take(&mut self.focus_editor) {
-                ui.focus(&resp);
-            }
-            if let Some(at) = self.pending_caret.take() {
-                let at = at.min(self.text.len());
-                ui.select_text(&resp, at..at);
-            }
-            caret_at = ui.text_selection(&resp).map(|selection| selection.caret);
-        }
-
-        // ---- Status bar ----------------------------------------------------
-        let (status_text, status_kind): (String, u8) = if filter_active {
-            if let Some(error) = &self.preview_error {
-                (error.clone(), 2)
-            } else if let Some((message, is_error)) = &self.notice {
-                (message.clone(), if *is_error { 2 } else { 1 })
-            } else {
-                ("过滤结果（只读预览）；清空过滤框即可返回编辑".to_string(), 0)
-            }
-        } else if let Some((message, is_error)) = &self.notice {
-            (message.clone(), if *is_error { 2 } else { 1 })
-        } else if let Some(error) = &doc_error {
-            (format!("解析失败：{}", error.message), 2)
-        } else {
-            (String::new(), 0)
-        };
-        let (line_count, char_count, caret_line, caret_col) = if preview_ok {
-            let at = caret_at.unwrap_or(0);
-            let (line, col) = line_col_at(&self.preview, at);
-            (
-                self.preview.lines().count(),
-                self.preview.chars().count(),
-                line,
-                col,
-            )
-        } else {
-            let at = caret_at.unwrap_or(0);
-            let (line, col) = line_col_at(&self.text, at);
-            (
-                self.text.lines().count(),
-                self.text.chars().count(),
-                line,
-                col,
-            )
-        };
-        ui.row().w_fill().items_center().gap(6).children(|ui| {
-            if !status_text.is_empty() {
-                let (color, icon) = match status_kind {
-                    2 => (theme.danger, Some(IconName::Warning)),
-                    1 => (theme.success, Some(IconName::Success)),
-                    _ => (theme.muted_foreground, None),
                 };
-                if let Some(icon) = icon {
-                    ui.icon(icon).size(13.0).text_color(color);
+            let selection = if editable {
+                self.editor.selection()
+            } else {
+                None
+            };
+            let show_caret = editable && self.focus == Focus::Editor;
+            let notice_for_paint: Option<(&str, bool)> = self
+                .notice
+                .as_ref()
+                .map(|notice| (notice.message.as_str(), notice.kind == NoticeKind::Error));
+            let empty_folds: [Option<usize>; 0] = [];
+            let folds: &[Option<usize>] = if editable {
+                &self.editor.folds
+            } else {
+                &empty_folds
+            };
+            let model = Render {
+                palette,
+                lines: display_lines.as_ref(),
+                display_rows: &display_rows,
+                folds,
+                collapsed: &self.editor.collapsed,
+                editable,
+                cursor: self.editor.cursor,
+                selection,
+                show_caret,
+                scroll: self.editor.scroll,
+                filter_text: &self.filter.text,
+                filter_cursor: self.filter.cursor,
+                filter_selection: self.filter.selection(),
+                filter_focused: self.focus == Focus::Filter,
+                notice: notice_for_paint,
+                hover_icon: hover_icon_for_paint,
+                pressed_icon,
+                preedit: &preedit,
+            };
+            let mut metrics = PaintMetrics::default();
+            let resp = ui
+                .canvas(Sizing::FILL, Sizing::FILL)
+                .ime()
+                .keys(&[Key::PageUp, Key::PageDown, Key::Tab])
+                .track_pointer()
+                .rounded(CARD_RADIUS)
+                .paint(|p| paint_editor(p, &model, &mut metrics));
+            (resp, metrics)
+        };
+
+        // The locally clamped scroll offset from this frame's paint.
+        self.editor.scroll = metrics.scroll;
+        let mut changed = false;
+        // Only bring the caret back into view when an edit / navigation /
+        // pointer action asks for it. Free wheel scrolling must not be snapped
+        // back to the caret row on the next repaint.
+        let mut ensure_caret = false;
+        let filter_now = preview_result.is_some();
+        let w = metrics.width;
+        let h = metrics.height;
+        let bar_top = h - BAR_HEIGHT;
+        let local = local_pointer(resp.rect(), pointer);
+        let in_card =
+            |lx: f32, ly: f32| w > 0.0 && h > 0.0 && lx >= 0.0 && lx < w && ly >= 0.0 && ly < h;
+
+        // ---- Pointer: press --------------------------------------------------
+        if input_pressed
+            && let Some((lx, ly)) = local
+            && in_card(lx, ly)
+        {
+            if ly >= bar_top {
+                if let Some(action) = icon_at(lx, ly, w, h) {
+                    self.press = Some(Press::Icon(action));
+                } else if lx >= THIS_WIDTH && lx < toolbar_left(w) {
+                    self.press = Some(Press::Filter);
+                    self.focus = Focus::Filter;
+                    self.pristine = false;
+                    self.clear_notice();
+                    let char_idx = self.filter_char_at(&metrics, lx);
+                    let byte = byte_from_char_index(&self.filter.text, char_idx);
+                    if shift {
+                        self.filter.anchor.get_or_insert(self.filter.cursor);
+                    } else {
+                        self.filter.anchor = None;
+                    }
+                    self.filter.cursor = byte;
+                    changed = true;
+                    ui.focus(&resp);
+                } else {
+                    self.press = None;
                 }
-                ui.text(&status_text)
-                    .text_sm()
-                    .text_color(color)
-                    .truncate();
+            } else if filter_now {
+                // Read-only preview: a click in the editor returns to editing
+                // (old `focus_editor`: clear filter, keep caret, clear selection).
+                self.filter.clear();
+                self.focus = Focus::Editor;
+                self.clear_notice();
+                self.editor.anchor = None;
+                self.press = None;
+                ensure_caret = true;
+                changed = true;
+                ui.focus(&resp);
+            } else if let Some(line) = self.fold_line_at(&metrics, lx, ly) {
+                self.editor.toggle_fold(line);
+                self.focus = Focus::Editor;
+                self.clear_notice();
+                self.press = None;
+                ensure_caret = true;
+                changed = true;
+                ui.focus(&resp);
+            } else if lx >= CODE_LEFT {
+                self.focus = Focus::Editor;
+                self.clear_notice();
+                if !self.filter.text.is_empty() {
+                    self.filter.clear();
+                }
+                let old_cursor = self.editor.cursor;
+                if let Some(offset) = self.editor_offset_at(&metrics, lx, ly) {
+                    self.editor.cursor = offset.min(self.editor.text.len());
+                }
+                if shift {
+                    self.editor.anchor = Some(old_cursor);
+                } else {
+                    self.editor.anchor = None;
+                }
+                self.editor.preferred_col = None;
+                let anchor = self.editor.anchor.unwrap_or(self.editor.cursor);
+                self.press = Some(Press::Editor { anchor });
+                ensure_caret = true;
+                changed = true;
+                ui.focus(&resp);
+            } else {
+                self.press = None;
             }
-            ui.spacer();
-            ui.text(format_args!(
-                "第 {caret_line} 行，第 {caret_col} 列 · {line_count} 行 · {char_count} 字符"
-            ))
-            .text_sm()
-            .muted();
-        });
+        }
+
+        // ---- Pointer: drag selection ----------------------------------------
+        if input_down
+            && let Some(Press::Editor { anchor }) = self.press
+            && let Some((lx, ly)) = local
+            && w > 0.0
+        {
+            let offset = self.editor_offset_at_clamped(&metrics, lx, ly);
+            if self.editor.cursor != offset || self.editor.anchor != Some(anchor) {
+                self.focus = Focus::Editor;
+                self.editor.cursor = offset;
+                self.editor.anchor = Some(anchor);
+                self.editor.preferred_col = None;
+                ensure_caret = true;
+                changed = true;
+            }
+        }
+
+        // ---- Pointer: release (run a toolbar action if it ended on its icon) --
+        if input_released {
+            if let Some(Press::Icon(action)) = self.press
+                && let Some((lx, ly)) = local
+                && in_card(lx, ly)
+                && icon_at(lx, ly, w, h) == Some(action)
+            {
+                self.run_tool(action, ui);
+                ensure_caret = true;
+                changed = true;
+            }
+            self.press = None;
+        }
+
+        // ---- Wheel over the editor area --------------------------------------
+        if scroll_delta != 0.0
+            && let Some((lx, ly)) = local
+            && w > 0.0
+            && lx >= 0.0
+            && lx < w
+            && ly >= 0.0
+            && ly < metrics.editor_h
+        {
+            self.scroll_accum += scroll_delta;
+            let steps = (self.scroll_accum / LINE_HEIGHT).trunc() as i32;
+            if steps != 0 {
+                self.scroll_accum -= steps as f32 * LINE_HEIGHT;
+                self.editor
+                    .scroll_by(steps, metrics.page_rows, metrics.display_row_count);
+                changed = true;
+            }
+        }
+
+        // ---- Keyboard --------------------------------------------------------
+        if self.handle_keys(ui, &resp, metrics.page_rows.max(1), shift) {
+            changed = true;
+            if self.focus == Focus::Editor {
+                ensure_caret = true;
+            }
+        }
+
+        // ---- Typed / pasted / IME-committed text -----------------------------
+        if let Some(ime) = ui.ime_on(&resp) {
+            let typed = ime.text().to_string();
+            if !typed.is_empty() {
+                if self.focus == Focus::Filter {
+                    if self.filter.insert(&typed) {
+                        self.pristine = false;
+                        self.clear_notice();
+                        changed = true;
+                    }
+                } else {
+                    if !self.filter.text.is_empty() {
+                        self.filter.clear();
+                    }
+                    self.clear_notice();
+                    self.editor.insert(&typed);
+                    self.pristine = false;
+                    ensure_caret = true;
+                    changed = true;
+                }
+            }
+        }
+
+        // ---- Keep the caret / scroll valid after this frame's changes --------
+        let page_rows = metrics.page_rows.max(1);
+        if !self.filter.text.trim().is_empty() {
+            let total = match filter_result(&self.editor.text, &self.filter.text) {
+                Ok(formatted) => build_lines(&formatted).len(),
+                Err(_) => self.editor.lines.len(),
+            };
+            self.editor.clamp_scroll(page_rows, total);
+        } else if ensure_caret {
+            self.editor.ensure_visible(page_rows);
+        }
+        if self.editor.scroll != old_scroll {
+            changed = true;
+        }
+
+        // ---- Focus, cursor shape and icon tooltip ----------------------------
+        if self.want_focus {
+            ui.focus(&resp);
+            self.want_focus = false;
+            changed = true;
+        }
+        let local_now = local_pointer(resp.rect(), pointer).or(local);
+        let hover_icon_now = local_now.and_then(|(lx, ly)| icon_at(lx, ly, w, h));
+        if let Some(action) = hover_icon_now {
+            ui.set_cursor(CursorIcon::Pointer);
+            ui.tooltip_with(&resp, action.tooltip()).side(Side::Top);
+        } else if let Some((lx, ly)) = local_now
+            && in_card(lx, ly)
+        {
+            if ly >= bar_top {
+                if lx >= THIS_WIDTH && lx < toolbar_left(w) {
+                    ui.set_cursor(CursorIcon::Text);
+                }
+            } else if lx < GUTTER_WIDTH {
+                if self.fold_line_at(&metrics, lx, ly).is_some() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+            } else if self.filter.text.trim().is_empty() {
+                ui.set_cursor(CursorIcon::Text);
+            } else {
+                // Clicking the read-only preview returns to editing.
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+        }
+
+        self.last_rect = resp.rect();
+
+        if let Some(notice) = &self.notice {
+            let elapsed = notice.shown_at.elapsed();
+            let duration = notice.duration();
+            if elapsed < duration {
+                ui.request_repaint_after(duration - elapsed);
+            } else {
+                self.notice = None;
+                ui.request_repaint();
+            }
+        }
+        if changed {
+            ui.request_repaint();
+        }
     }
 }
 
@@ -771,7 +1284,7 @@ impl Plugin for JsonPlugin {
     const KEYWORD: &'static str = "json";
     const DESCRIPTION: &'static str =
         "JSON 格式化、压缩复制、去注释、XML / TypeScript 转换与路径过滤";
-    const VERSION: &'static str = "0.2.0";
+    const VERSION: &'static str = "0.2.1";
 
     fn new(_host: &HostApi) -> Self {
         Self::fresh()
@@ -779,17 +1292,637 @@ impl Plugin for JsonPlugin {
 
     fn ui(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx<'_>) {
         self.sync_query(ctx.query(), ui);
-        ui.column()
-            .fill()
-            .gap(8)
-            .children(|ui| self.body(ui, ctx));
+        // The host wraps plugins in a rounded, 12px-padded panel. Pull the
+        // canvas back out to that panel's edges so the editor fills the old
+        // ~756px-wide content region (the host clips it to its rounded box).
+        ui.column().fill().m(-12.0).children(|ui| self.body(ui));
     }
 }
 
 export_plugin!(JsonPlugin);
 
 // ---------------------------------------------------------------------------
-// Tests (pure UI-independent helpers; JSON logic tests live in json_core.rs)
+// Rendering
+// ---------------------------------------------------------------------------
+
+struct Render<'a> {
+    palette: Palette,
+    lines: &'a [LineInfo],
+    display_rows: &'a [usize],
+    folds: &'a [Option<usize>],
+    collapsed: &'a HashSet<usize>,
+    editable: bool,
+    cursor: usize,
+    selection: Option<(usize, usize)>,
+    show_caret: bool,
+    scroll: usize,
+    filter_text: &'a str,
+    filter_cursor: usize,
+    filter_selection: Option<(usize, usize)>,
+    filter_focused: bool,
+    notice: Option<(&'a str, bool)>,
+    hover_icon: Option<ToolAction>,
+    pressed_icon: Option<ToolAction>,
+    preedit: &'a str,
+}
+
+#[derive(Default)]
+struct PaintMetrics {
+    width: f32,
+    height: f32,
+    editor_h: f32,
+    page_rows: usize,
+    scroll: usize,
+    display_rows: Vec<usize>,
+    display_row_count: usize,
+    row_x: Vec<Vec<f32>>,
+    filter_x: f32,
+    filter_w: f32,
+    filter_xs: Vec<f32>,
+    filter_visible_chars: usize,
+}
+
+fn local_pointer(rect: Rect, pointer: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let (px, py) = pointer?;
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    Some((px - rect.x, py - rect.y))
+}
+
+fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics) {
+    let (w, h) = p.size();
+    let editor_h = (h - BAR_HEIGHT).max(0.0);
+    let bar_top = editor_h;
+    let page_rows = (((editor_h - PAD_TOP * 2.0) / LINE_HEIGHT).floor().max(1.0)) as usize;
+    let total_rows = m.display_rows.len();
+    let scroll = m.scroll.min(total_rows.saturating_sub(page_rows));
+    let code_right = (w - CODE_RIGHT_PAD).max(CODE_LEFT);
+    let palette = m.palette;
+
+    let mono = Font::mono(CODE_FONT_SIZE);
+    let number_font = Font::mono(NUMBER_FONT_SIZE);
+    let filter_font = Font::mono(12.0);
+    let this_font = Font::ui(12.0);
+
+    metrics.width = w;
+    metrics.height = h;
+    metrics.editor_h = editor_h;
+    metrics.page_rows = page_rows;
+    metrics.scroll = scroll;
+    metrics.display_row_count = total_rows;
+    metrics.display_rows.clear();
+    metrics.row_x.clear();
+
+    // Rounded panel background, then the gutter divider.
+    p.rounded(Rect::new(0.0, 0.0, w, h), CARD_RADIUS, palette.editor_bg);
+    p.rect(
+        Rect::new(GUTTER_WIDTH, 0.0, 1.0, editor_h),
+        palette.gutter_sep,
+    );
+
+    let (cursor_line, cursor_col) = locate_line(m.lines, m.cursor);
+    let preedit = m.preedit.replace(['\n', '\r'], " ");
+    let mut ime_caret: Option<Rect> = None;
+    let visible_end = (scroll + page_rows).min(total_rows);
+
+    for (row, &orig) in m
+        .display_rows
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(page_rows)
+    {
+        let Some(line) = m.lines.get(orig) else {
+            continue;
+        };
+        let y = PAD_TOP + (row - scroll) as f32 * LINE_HEIGHT;
+        let code_text_y = y + CODE_TEXT_DY;
+        let xs = x_positions(&line.text, |prefix| p.measure(mono, prefix));
+        metrics.row_x.push(xs.clone());
+        metrics.display_rows.push(orig);
+
+        let active_line = m.show_caret && orig == cursor_line;
+
+        // Line number: right-aligned in the old 30px box at x = 4.
+        let label = (orig + 1).to_string();
+        let label_width = p.measure(number_font, &label);
+        p.text(
+            number_font,
+            (4.0 + 30.0 - label_width, y + NUMBER_TEXT_DY),
+            &label,
+            if active_line {
+                palette.gutter_active
+            } else {
+                palette.gutter
+            },
+        );
+
+        // Fold chevron (expanded: down, collapsed: right).
+        if m.editable && matches!(m.folds.get(orig), Some(Some(_))) {
+            let collapsed = m.collapsed.contains(&orig);
+            let cx = 49.0;
+            let cy = y + LINE_HEIGHT / 2.0;
+            if collapsed {
+                p.line((cx - 1.6, cy - 3.2), (cx + 1.7, cy), 1.3, palette.fold);
+                p.line((cx + 1.7, cy), (cx - 1.6, cy + 3.2), 1.3, palette.fold);
+            } else {
+                p.line((cx - 3.2, cy - 1.5), (cx, cy + 1.7), 1.3, palette.fold);
+                p.line((cx, cy + 1.7), (cx + 3.2, cy - 1.5), 1.3, palette.fold);
+            }
+        }
+
+        // Selection under the text.
+        if m.editable
+            && let Some(selection) = m.selection
+            && let Some((local_start, local_end, covers_newline)) =
+                line_selection_span(line, selection)
+        {
+            let start_char = char_index_from_byte(&line.text, local_start);
+            let end_char = char_index_from_byte(&line.text, local_end);
+            let mut x0 = CODE_LEFT + xs.get(start_char).copied().unwrap_or(0.0);
+            let mut x1 = CODE_LEFT + xs.get(end_char).copied().unwrap_or(0.0);
+            if covers_newline && local_end == line.text.len() {
+                x1 = x1.max(x0 + 6.0);
+            }
+            x0 = x0.clamp(CODE_LEFT, code_right);
+            x1 = x1.clamp(CODE_LEFT, code_right);
+            if x1 > x0 {
+                p.rect(Rect::new(x0, y, x1 - x0, LINE_HEIGHT), palette.selection);
+            }
+        }
+
+        // Syntax-coloured tokens, clipped to the right edge of the panel.
+        let max_rel = (code_right - CODE_LEFT).max(0.0);
+        for token in &line.tokens {
+            let c0 = char_index_from_byte(&line.text, token.start);
+            let c1 = char_index_from_byte(&line.text, token.end);
+            let x0 = xs.get(c0).copied().unwrap_or(max_rel);
+            if x0 >= max_rel {
+                continue;
+            }
+            let mut draw_end = c1;
+            while draw_end > c0 && xs.get(draw_end).copied().unwrap_or(max_rel) > max_rel {
+                draw_end -= 1;
+            }
+            if draw_end <= c0 {
+                continue;
+            }
+            let end_byte = byte_from_char_index(&line.text, draw_end);
+            if end_byte > token.start {
+                p.text(
+                    mono,
+                    (CODE_LEFT + x0, code_text_y),
+                    &line.text[token.start..end_byte],
+                    palette.token(token.kind),
+                );
+            }
+        }
+
+        // Caret, IME preedit and candidate position on the active line.
+        if m.show_caret && orig == cursor_line {
+            let cursor_char = char_index_from_byte(&line.text, cursor_col);
+            let cx = CODE_LEFT + xs.get(cursor_char).copied().unwrap_or(0.0);
+            let caret_draw_x = cx.min((code_right - 1.5).max(CODE_LEFT));
+            if cx <= code_right - 1.5 {
+                p.rect(
+                    Rect::new(cx, y + 2.5, 1.5, LINE_HEIGHT - 5.0),
+                    palette.accent,
+                );
+            }
+            ime_caret = Some(Rect::new(caret_draw_x, y + 2.5, 1.5, LINE_HEIGHT - 5.0));
+            if !preedit.is_empty() && cx < code_right {
+                let avail = (code_right - cx - 1.0).max(0.0);
+                let shown = fitted_prefix(p, mono, &preedit, avail);
+                if !shown.is_empty() {
+                    let px = cx + 1.0;
+                    let pw = p.measure(mono, shown);
+                    p.text(mono, (px, code_text_y), shown, palette.text);
+                    p.line(
+                        (px, code_text_y + 15.0),
+                        (px + pw, code_text_y + 15.0),
+                        1.0,
+                        palette.accent,
+                    );
+                    ime_caret = Some(Rect::new(px + pw, y + 2.5, 1.5, LINE_HEIGHT - 5.0));
+                }
+            }
+        }
+    }
+    // If the caret row is not visible (e.g. a read-only preview), still keep a
+    // sane metrics row count for pointer hit-testing.
+    metrics
+        .display_rows
+        .truncate(visible_end.saturating_sub(scroll));
+
+    // ---- Bottom bar ----------------------------------------------------------
+    p.rounded(
+        Rect::new(0.0, bar_top, w, BAR_HEIGHT),
+        [0.0, 0.0, CARD_RADIUS, CARD_RADIUS],
+        palette.bar_bg,
+    );
+    // `this` label.
+    let this_w = p.measure(this_font, "this");
+    p.text(
+        this_font,
+        ((THIS_WIDTH - this_w) / 2.0, bar_top + 9.0),
+        "this",
+        palette.this_text,
+    );
+
+    let toolbar_x = toolbar_left(w);
+    let filter_x = THIS_WIDTH;
+    let filter_w = (toolbar_x - filter_x).max(0.0);
+    let filter_text_x = filter_x + 8.0;
+    let filter_text_y = bar_top + 11.0;
+    let avail = (filter_w - 16.0).max(0.0);
+    if filter_w > 0.0 {
+        p.rect(
+            Rect::new(filter_x, bar_top, filter_w, BAR_HEIGHT),
+            palette.filter_bg,
+        );
+    }
+
+    let filter_xs = x_positions(m.filter_text, |prefix| p.measure(filter_font, prefix));
+    let visible_filter_chars = filter_xs
+        .iter()
+        .rposition(|&x| x <= avail + 0.01)
+        .unwrap_or(0);
+    if m.filter_focused
+        && let Some(selection) = m.filter_selection
+    {
+        let c0 = char_index_from_byte(m.filter_text, selection.0).min(visible_filter_chars);
+        let c1 = char_index_from_byte(m.filter_text, selection.1).min(visible_filter_chars);
+        if c1 > c0 {
+            let x0 = filter_text_x + filter_xs.get(c0).copied().unwrap_or(0.0);
+            let x1 = filter_text_x + filter_xs.get(c1).copied().unwrap_or(0.0);
+            p.rect(
+                Rect::new(x0, bar_top + 10.0, x1 - x0, 18.0),
+                palette.selection,
+            );
+        }
+    }
+    if m.filter_text.is_empty() {
+        if !m.filter_focused {
+            let placeholder = fit_text_with_ellipsis(p, filter_font, FILTER_PLACEHOLDER, avail);
+            p.text(
+                filter_font,
+                (filter_text_x, filter_text_y),
+                placeholder,
+                palette.placeholder,
+            );
+        }
+    } else {
+        let end_byte = byte_from_char_index(m.filter_text, visible_filter_chars);
+        p.text(
+            filter_font,
+            (filter_text_x, filter_text_y),
+            &m.filter_text[..end_byte],
+            palette.filter_text,
+        );
+    }
+    if m.filter_focused {
+        let cursor_char = char_index_from_byte(m.filter_text, m.filter_cursor);
+        let visible_cursor = cursor_char.min(visible_filter_chars);
+        let cx = (filter_text_x + filter_xs.get(visible_cursor).copied().unwrap_or(0.0))
+            .min((filter_x + filter_w - 2.0).max(filter_text_x));
+        if !preedit.is_empty() && filter_w > 16.0 {
+            let shown = fitted_prefix(
+                p,
+                filter_font,
+                &preedit,
+                (filter_x + filter_w - 2.0 - cx - 1.0).max(0.0),
+            );
+            if !shown.is_empty() {
+                let pw = p.measure(filter_font, shown);
+                p.text(
+                    filter_font,
+                    (cx + 1.0, filter_text_y),
+                    shown,
+                    palette.filter_text,
+                );
+                p.line(
+                    (cx + 1.0, bar_top + 28.0),
+                    (cx + 1.0 + pw, bar_top + 28.0),
+                    1.0,
+                    palette.accent,
+                );
+                ime_caret = Some(Rect::new(cx + 1.0 + pw, bar_top + 12.0, 1.2, 14.0));
+            }
+        } else {
+            p.rect(
+                Rect::new(cx, bar_top + 12.0, 1.2, 14.0),
+                palette.filter_text,
+            );
+            ime_caret = Some(Rect::new(cx, bar_top + 12.0, 1.2, 14.0));
+        }
+    }
+
+    // Toolbar buttons.
+    for (index, action) in TOOL_ACTIONS.iter().enumerate() {
+        let bx = icon_button_left(index, w);
+        let button_rect = Rect::new(bx, bar_top, ICON_BUTTON_WIDTH, ICON_BUTTON_HEIGHT);
+        let (bg, is_custom) = if m.pressed_icon == Some(*action) {
+            (palette.icon_active, true)
+        } else if m.hover_icon == Some(*action) {
+            (palette.icon_hover, true)
+        } else {
+            (palette.bar_bg, false)
+        };
+        if is_custom {
+            let radii = [
+                0.0,
+                0.0,
+                if index == TOOL_COUNT - 1 {
+                    CARD_RADIUS
+                } else {
+                    0.0
+                },
+                0.0,
+            ];
+            p.rounded(button_rect, radii, bg);
+        }
+        if index == 4 {
+            let sx = bx - SEPARATOR_WIDTH;
+            p.rect(
+                Rect::new(sx, bar_top + 7.0, SEPARATOR_WIDTH, 24.0),
+                palette.separator,
+            );
+        }
+        let ox = bx + (ICON_BUTTON_WIDTH - ICON_SIZE) / 2.0;
+        let oy = bar_top + (ICON_BUTTON_HEIGHT - ICON_SIZE) / 2.0;
+        draw_icon(p, *action, ox, oy, palette.icon, bg);
+    }
+
+    // ---- Toast above the bottom bar, bottom-right ----------------------------
+    if let Some((message, is_error)) = m.notice {
+        let font = Font::ui(12.5);
+        let max_box_w = (w - 16.0).max(32.0);
+        let text = fit_text_with_ellipsis(p, font, message, (max_box_w - 22.0).max(8.0));
+        let text_w = p.measure(font, &text);
+        let box_w = (text_w + 22.0).ceil().min(max_box_w);
+        let box_h = TOAST_HEIGHT;
+        let x = (w - 12.0 - box_w).max(8.0);
+        let y = (bar_top - 10.0 - box_h).max(4.0);
+        let border = if is_error {
+            palette.danger.alpha(0.4)
+        } else {
+            palette.success.alpha(0.4)
+        };
+        let ink = if is_error {
+            palette.danger
+        } else {
+            palette.success
+        };
+        p.rounded(Rect::new(x, y, box_w, box_h), 0.0, border);
+        p.rect(
+            Rect::new(x + 1.0, y + 1.0, (box_w - 2.0).max(0.0), box_h - 2.0),
+            palette.toast_bg,
+        );
+        p.text(font, (x + 11.0, y + 7.5), &text, ink);
+    }
+
+    // Thin border around the whole card (like the old host panel).
+    if w > 2.0 && h > 2.0 {
+        let border = rounded_rect_path(
+            Rect::new(0.5, 0.5, w - 1.0, h - 1.0),
+            (CARD_RADIUS - 0.5).max(0.0),
+        );
+        p.stroke_path(
+            &border,
+            StrokeStyle::new(1.0).join(LineJoin::Round),
+            palette.border,
+        );
+    }
+
+    metrics.filter_x = filter_x;
+    metrics.filter_w = filter_w;
+    metrics.filter_xs = filter_xs;
+    metrics.filter_visible_chars = visible_filter_chars;
+
+    if let Some(rect) = ime_caret {
+        p.ime_caret(rect);
+    }
+}
+
+fn fitted_prefix<'a>(p: &Painter<'_>, font: Font, text: &'a str, max_width: f32) -> &'a str {
+    if max_width <= 0.0 {
+        return "";
+    }
+    let mut end = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if p.measure(font, &text[..next]) > max_width {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
+}
+
+fn fit_text_with_ellipsis(p: &Painter<'_>, font: Font, text: &str, max_width: f32) -> String {
+    if p.measure(font, text) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = p.measure(font, ellipsis);
+    if max_width <= ellipsis_w {
+        return ellipsis.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut trial = out.clone();
+        trial.push(ch);
+        if p.measure(font, &trial) + ellipsis_w > max_width {
+            break;
+        }
+        out = trial;
+    }
+    out.push('…');
+    out
+}
+
+fn rounded_rect_path(rect: Rect, radius: f32) -> Path {
+    let (x0, y0) = (rect.x, rect.y);
+    let (x1, y1) = (rect.x + rect.w, rect.y + rect.h);
+    let r = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let mut path = Path::new();
+    path.move_to(x0 + r, y0);
+    path.line_to(x1 - r, y0);
+    path.quad_to(x1, y0, x1, y0 + r);
+    path.line_to(x1, y1 - r);
+    path.quad_to(x1, y1, x1 - r, y1);
+    path.line_to(x0 + r, y1);
+    path.quad_to(x0, y1, x0, y1 - r);
+    path.line_to(x0, y0 + r);
+    path.quad_to(x0, y0, x0 + r, y0);
+    path.close();
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Old vector icons, reproduced with CPUI strokes and fills
+// ---------------------------------------------------------------------------
+
+fn icon_pt(ox: f32, oy: f32, x: f32, y: f32) -> (f32, f32) {
+    (
+        ox + 10.0 + (x - 10.0) * ICON_SCALE,
+        oy + 10.0 + (y - 10.0) * ICON_SCALE,
+    )
+}
+
+fn path_move(path: &mut Path, ox: f32, oy: f32, x: f32, y: f32) {
+    let (px, py) = icon_pt(ox, oy, x, y);
+    path.move_to(px, py);
+}
+
+fn path_line(path: &mut Path, ox: f32, oy: f32, x: f32, y: f32) {
+    let (px, py) = icon_pt(ox, oy, x, y);
+    path.line_to(px, py);
+}
+
+fn path_quad(path: &mut Path, ox: f32, oy: f32, cx: f32, cy: f32, x: f32, y: f32) {
+    let (pcx, pcy) = icon_pt(ox, oy, cx, cy);
+    let (px, py) = icon_pt(ox, oy, x, y);
+    path.quad_to(pcx, pcy, px, py);
+}
+
+fn rounded_subpath(path: &mut Path, ox: f32, oy: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) {
+    path_move(path, ox, oy, x0 + r, y0);
+    path_line(path, ox, oy, x1 - r, y0);
+    path_quad(path, ox, oy, x1, y0, x1, y0 + r);
+    path_line(path, ox, oy, x1, y1 - r);
+    path_quad(path, ox, oy, x1, y1, x1 - r, y1);
+    path_line(path, ox, oy, x0 + r, y1);
+    path_quad(path, ox, oy, x0, y1, x0, y1 - r);
+    path_line(path, ox, oy, x0, y0 + r);
+    path_quad(path, ox, oy, x0, y0, x0 + r, y0);
+}
+
+fn draw_icon(p: &mut Painter<'_>, action: ToolAction, ox: f32, oy: f32, color: Color, bg: Color) {
+    let stroke = |width: f32| {
+        StrokeStyle::new(width)
+            .cap(LineCap::Round)
+            .join(LineJoin::Round)
+    };
+    match action {
+        ToolAction::Format => {
+            // `{}` — two curled braces.
+            let mut path = Path::new();
+            path_move(&mut path, ox, oy, 8.2, 2.6);
+            path_line(&mut path, ox, oy, 7.2, 2.6);
+            path_quad(&mut path, ox, oy, 6.0, 2.6, 6.0, 3.8);
+            path_line(&mut path, ox, oy, 6.0, 7.1);
+            path_quad(&mut path, ox, oy, 6.0, 9.3, 4.5, 10.0);
+            path_quad(&mut path, ox, oy, 6.0, 10.7, 6.0, 12.9);
+            path_line(&mut path, ox, oy, 6.0, 16.2);
+            path_quad(&mut path, ox, oy, 6.0, 17.4, 7.2, 17.4);
+            path_line(&mut path, ox, oy, 8.2, 17.4);
+
+            path_move(&mut path, ox, oy, 11.8, 2.6);
+            path_line(&mut path, ox, oy, 12.8, 2.6);
+            path_quad(&mut path, ox, oy, 14.0, 2.6, 14.0, 3.8);
+            path_line(&mut path, ox, oy, 14.0, 7.1);
+            path_quad(&mut path, ox, oy, 14.0, 9.3, 15.5, 10.0);
+            path_quad(&mut path, ox, oy, 14.0, 10.7, 14.0, 12.9);
+            path_line(&mut path, ox, oy, 14.0, 16.2);
+            path_quad(&mut path, ox, oy, 14.0, 17.4, 12.8, 17.4);
+            path_line(&mut path, ox, oy, 11.8, 17.4);
+            p.stroke_path(&path, stroke(1.9), color);
+        }
+        ToolAction::CollapseAll => {
+            // Old `IconKind::Fold`: two chevrons pointing toward each other.
+            let mut path = Path::new();
+            path_move(&mut path, ox, oy, 4.8, 5.0);
+            path_line(&mut path, ox, oy, 10.0, 8.9);
+            path_line(&mut path, ox, oy, 15.2, 5.0);
+            path_move(&mut path, ox, oy, 4.8, 15.0);
+            path_line(&mut path, ox, oy, 10.0, 11.1);
+            path_line(&mut path, ox, oy, 15.2, 15.0);
+            p.stroke_path(&path, stroke(2.0), color);
+        }
+        ToolAction::ExpandAll => {
+            // Old `IconKind::Unfold`: two chevrons pointing away from each other.
+            let mut path = Path::new();
+            path_move(&mut path, ox, oy, 5.2, 6.4);
+            path_line(&mut path, ox, oy, 10.0, 2.6);
+            path_line(&mut path, ox, oy, 14.8, 6.4);
+            path_move(&mut path, ox, oy, 5.2, 13.6);
+            path_line(&mut path, ox, oy, 10.0, 17.4);
+            path_line(&mut path, ox, oy, 14.8, 13.6);
+            p.stroke_path(&path, stroke(2.0), color);
+        }
+        ToolAction::StripComments => {
+            // Old `IconKind::Comment`: rounded note, two text lines and a slash.
+            let mut path = Path::new();
+            rounded_subpath(&mut path, ox, oy, 3.0, 4.0, 16.8, 14.6, 1.8);
+            path_move(&mut path, ox, oy, 6.6, 8.3);
+            path_line(&mut path, ox, oy, 13.2, 8.3);
+            path_move(&mut path, ox, oy, 6.6, 11.0);
+            path_line(&mut path, ox, oy, 11.2, 11.0);
+            path_move(&mut path, ox, oy, 3.6, 3.0);
+            path_line(&mut path, ox, oy, 16.6, 17.0);
+            p.stroke_path(&path, stroke(1.8), color);
+        }
+        ToolAction::MinifyCopy => {
+            // Old `IconKind::Compress`: arrows squeezing two centre lines.
+            let mut path = Path::new();
+            path_move(&mut path, ox, oy, 10.0, 2.8);
+            path_line(&mut path, ox, oy, 10.0, 6.6);
+            path_move(&mut path, ox, oy, 7.8, 4.5);
+            path_line(&mut path, ox, oy, 10.0, 6.8);
+            path_line(&mut path, ox, oy, 12.2, 4.5);
+            path_move(&mut path, ox, oy, 4.6, 9.4);
+            path_line(&mut path, ox, oy, 15.4, 9.4);
+            path_move(&mut path, ox, oy, 4.6, 11.4);
+            path_line(&mut path, ox, oy, 15.4, 11.4);
+            path_move(&mut path, ox, oy, 10.0, 17.2);
+            path_line(&mut path, ox, oy, 10.0, 13.4);
+            path_move(&mut path, ox, oy, 7.8, 15.5);
+            path_line(&mut path, ox, oy, 10.0, 13.2);
+            path_line(&mut path, ox, oy, 12.2, 15.5);
+            p.stroke_path(&path, stroke(1.8), color);
+        }
+        ToolAction::MinifyQuoteCopy => {
+            // Old toolbar used the bold text glyph `”` at 25px.
+            let font = Font::ui(25.0).bold();
+            let glyph = "\u{201D}";
+            let gw = p.measure(font, glyph);
+            p.text(font, (ox + 10.0 - gw / 2.0, oy - 1.0), glyph, color);
+        }
+        ToolAction::XmlCopy => {
+            let mut path = Path::new();
+            path_move(&mut path, ox, oy, 7.6, 4.9);
+            path_line(&mut path, ox, oy, 2.7, 10.0);
+            path_line(&mut path, ox, oy, 7.6, 15.1);
+            path_move(&mut path, ox, oy, 12.4, 4.9);
+            path_line(&mut path, ox, oy, 17.3, 10.0);
+            path_line(&mut path, ox, oy, 12.4, 15.1);
+            p.stroke_path(&path, stroke(2.0), color);
+        }
+        ToolAction::TsCopy => {
+            // Old `IconKind::Document`: a filled page with two bg-coloured lines.
+            let mut page = Path::new();
+            path_move(&mut page, ox, oy, 4.6, 2.4);
+            path_line(&mut page, ox, oy, 11.9, 2.4);
+            path_line(&mut page, ox, oy, 15.6, 6.1);
+            path_line(&mut page, ox, oy, 15.6, 17.6);
+            path_line(&mut page, ox, oy, 4.6, 17.6);
+            page.close();
+            p.fill_path(&page, FillRule::NonZero, color);
+
+            for (x0, y0, x1, y1) in [(7.0, 9.0, 13.6, 10.8), (7.0, 12.3, 11.6, 14.1)] {
+                let (ax, ay) = icon_pt(ox, oy, x0, y0);
+                let (bx, by) = icon_pt(ox, oy, x1, y1);
+                p.rect(Rect::new(ax, ay, bx - ax, by - ay), bg);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure UI-independent helpers; editor tests live in editor.rs,
+// JSON logic tests live in json_core.rs)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -879,7 +2012,10 @@ mod tests {
 
         let (message, is_error) = import_text("not json").unwrap_err();
         assert!(is_error);
-        assert!(message.starts_with("剪贴板内容不是合法 JSON："), "{message}");
+        assert!(
+            message.starts_with("剪贴板内容不是合法 JSON："),
+            "{message}"
+        );
     }
 
     #[test]
@@ -907,8 +2043,11 @@ mod tests {
     #[test]
     fn filter_result_preview_and_errors() {
         let root = r#"{"items":[{"name":"a","active":true},{"name":"b","active":false}]}"#;
-        let preview =
-            filter_result(root, ".items.filter(x => x.active == true).map(x => x.name)").unwrap();
+        let preview = filter_result(
+            root,
+            ".items.filter(x => x.active == true).map(x => x.name)",
+        )
+        .unwrap();
         assert_eq!(preview, "[\n  \"a\"\n]");
 
         let error = filter_result(root, ".items.filter(x => x.)").unwrap_err();
@@ -931,13 +2070,408 @@ mod tests {
     #[test]
     fn sample_json_is_valid_and_filterable() {
         let value = parse_json(SAMPLE_JSON).unwrap();
-        let names = eval_filter(&value, ".extensions.map(x => x.name)").unwrap();
+        let features = eval_filter(&value, ".features.map(x => x)").unwrap();
         assert_eq!(
-            format_minified(&names),
-            r#"["JSON 编辑器","编码小助手"]"#
+            format_minified(&features),
+            r#"["search","extensions","detached-window"]"#
         );
         assert!(looks_like_json(SAMPLE_JSON));
         assert!(looks_like_query("a=1&b=2"));
         assert!(!looks_like_query("{\"a\":1}"));
+    }
+
+    #[test]
+    fn toolbar_layout_and_hit_testing_match_the_old_order() {
+        assert_eq!(TOOL_ACTIONS.len(), 8);
+        let (w, h) = (732.0, 558.0);
+        let bar_top = h - BAR_HEIGHT;
+        for (index, action) in TOOL_ACTIONS.iter().enumerate() {
+            let left = icon_button_left(index, w);
+            assert_eq!(
+                icon_at(left + ICON_BUTTON_WIDTH / 2.0, bar_top + 19.0, w, h),
+                Some(*action)
+            );
+            assert_eq!(icon_at(left, bar_top + 19.0, w, h), Some(*action));
+            assert_eq!(
+                icon_at(left + ICON_BUTTON_WIDTH - 0.01, bar_top + 19.0, w, h),
+                Some(*action)
+            );
+        }
+        // The 1px separator is not a button, and neither is the filter area.
+        let sep_x = icon_button_left(4, w) - SEPARATOR_WIDTH / 2.0;
+        assert_eq!(icon_at(sep_x, bar_top + 19.0, w, h), None);
+        assert_eq!(icon_at(THIS_WIDTH + 10.0, bar_top + 19.0, w, h), None);
+        assert_eq!(icon_at(10.0, 10.0, w, h), None);
+        // Rightmost icon ends exactly at the right edge.
+        let last = icon_button_left(7, w);
+        assert!((last + ICON_BUTTON_WIDTH - w).abs() < 0.001);
+        assert!(icon_button_left(0, w) < icon_button_left(3, w));
+        assert!(icon_button_left(4, w) > icon_button_left(3, w));
+    }
+
+    // Offscreen interaction harness. It drives the same `body` used by the
+    // plugin through CPUI's test input, and writes BMPs only when the optional
+    // `KITE_JSON_SHOT_DIR` environment variable is set (used for visual review).
+    struct Harness {
+        plugin: JsonPlugin,
+        ready: bool,
+        initial: Option<String>,
+    }
+
+    impl cpui::App for Harness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            if !self.ready {
+                self.ready = true;
+                self.plugin.editor.reset(
+                    self.initial
+                        .take()
+                        .unwrap_or_else(|| SAMPLE_JSON.to_string()),
+                    0,
+                );
+                self.plugin.focus = Focus::Editor;
+                self.plugin.want_focus = true;
+                self.plugin.pristine = true;
+            }
+            ui.column().fill().children(|ui| self.plugin.body(ui));
+        }
+    }
+
+    fn save_bmp(dir: &std::path::Path, name: &str, snapshot: &cpui::Snapshot) {
+        use std::io::{BufWriter, Write as _};
+        let path = dir.join(name);
+        let (width, height, pixels) = (snapshot.width, snapshot.height, &snapshot.pixels);
+        let row_bytes = (width * 3 + 3) & !3;
+        let pixel_bytes = row_bytes * height;
+        let mut w = BufWriter::new(std::fs::File::create(&path).expect("create bmp"));
+        w.write_all(b"BM").unwrap();
+        w.write_all(&(54 + pixel_bytes).to_le_bytes()).unwrap();
+        w.write_all(&0u32.to_le_bytes()).unwrap();
+        w.write_all(&54u32.to_le_bytes()).unwrap();
+        w.write_all(&40u32.to_le_bytes()).unwrap();
+        w.write_all(&(width as i32).to_le_bytes()).unwrap();
+        w.write_all(&(height as i32).to_le_bytes()).unwrap();
+        w.write_all(&1u16.to_le_bytes()).unwrap();
+        w.write_all(&24u16.to_le_bytes()).unwrap();
+        w.write_all(&0u32.to_le_bytes()).unwrap();
+        w.write_all(&pixel_bytes.to_le_bytes()).unwrap();
+        w.write_all(&2835i32.to_le_bytes()).unwrap();
+        w.write_all(&2835i32.to_le_bytes()).unwrap();
+        w.write_all(&0u32.to_le_bytes()).unwrap();
+        w.write_all(&0u32.to_le_bytes()).unwrap();
+        let mut row = vec![0u8; row_bytes as usize];
+        for y in (0..height).rev() {
+            row.fill(0);
+            let line = &pixels[(y * width) as usize..((y + 1) * width) as usize];
+            for (x, &px) in line.iter().enumerate() {
+                row[x * 3] = (px & 0xff) as u8;
+                row[x * 3 + 1] = ((px >> 8) & 0xff) as u8;
+                row[x * 3 + 2] = ((px >> 16) & 0xff) as u8;
+            }
+            w.write_all(&row).unwrap();
+        }
+        w.flush().unwrap();
+        println!("wrote {}", path.display());
+    }
+
+    #[test]
+    fn offscreen_pointer_and_keyboard_harness() {
+        let width = 732u32;
+        let height = 560u32;
+        let mut target = cpui::Offscreen::new(width as f32, height as f32, 1.0).expect("offscreen");
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: None,
+        };
+        let shots = std::env::var_os("KITE_JSON_SHOT_DIR").map(std::path::PathBuf::from);
+        let bar_y = height as f32 - BAR_HEIGHT + 19.0;
+
+        for _ in 0..5 {
+            ctx.frame(&mut target, &mut app);
+        }
+        assert!(
+            !app.plugin.want_focus,
+            "the canvas should have requested focus"
+        );
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-default.bmp", &target.snapshot());
+        }
+
+        let click = |ctx: &mut cpui::Context,
+                     target: &mut cpui::Offscreen,
+                     app: &mut Harness,
+                     x: f32,
+                     y: f32| {
+            ctx.input.pointer = Some((x, y));
+            ctx.frame(target, app);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(target, app);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            ctx.frame(target, app);
+            ctx.frame(target, app);
+        };
+
+        // Fold line 5 (`"features": [`), then unfold it again.
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            49.0,
+            PAD_TOP + 4.0 * LINE_HEIGHT + 10.0,
+        );
+        assert!(app.plugin.editor.collapsed.contains(&4));
+        assert_eq!(app.plugin.editor.rows(), vec![0, 1, 2, 3, 4, 9]);
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-fold.bmp", &target.snapshot());
+        }
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            49.0,
+            PAD_TOP + 4.0 * LINE_HEIGHT + 10.0,
+        );
+        assert!(app.plugin.editor.collapsed.is_empty());
+
+        // Click the filter, type a path and capture the read-only preview.
+        click(&mut ctx, &mut target, &mut app, 100.0, bar_y);
+        assert_eq!(app.plugin.focus, Focus::Filter);
+        ctx.input.text.push_str(".features");
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.filter.text, ".features");
+        assert_eq!(
+            filter_result(&app.plugin.editor.text, ".features").unwrap(),
+            "[\n  \"search\",\n  \"extensions\",\n  \"detached-window\"\n]"
+        );
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-filter.bmp", &target.snapshot());
+        }
+
+        // An invalid filter shows the error toast over a read-only preview.
+        ctx.input.text.push_str("(");
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.filter.text, ".features(");
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-filter-error.bmp", &target.snapshot());
+        }
+        // The filter error toast also expires while the read-only error preview
+        // stays in place (the next filter edit will validate again).
+        assert!(
+            app.plugin
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.kind == NoticeKind::Error)
+        );
+        app.plugin.notice.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(10);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.plugin.notice.is_none());
+        assert_eq!(app.plugin.filter.text, ".features(");
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.plugin.notice.is_none(),
+            "the same error is not announced again every frame"
+        );
+
+        // A click in the preview returns to editing with the filter cleared.
+        click(&mut ctx, &mut target, &mut app, 400.0, 300.0);
+        assert!(app.plugin.filter.text.is_empty());
+        assert_eq!(app.plugin.focus, Focus::Editor);
+
+        // Ctrl+A selects all, typing replaces it, Ctrl+Z restores the old text.
+        ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.selection(), Some((0, SAMPLE_JSON.len())));
+        ctx.input.text.push_str("{\"a\":1}");
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\"a\":1}");
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-edited.bmp", &target.snapshot());
+        }
+
+        // Toolbar format icon: pretty-print + green toast.
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            icon_button_left(0, width as f32) + 18.0,
+            bar_y,
+        );
+        assert_eq!(app.plugin.editor.text, "{\n  \"a\": 1\n}");
+        assert!(
+            app.plugin
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.message == "已格式化 JSON")
+        );
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-format.bmp", &target.snapshot());
+        }
+
+        // Collapse all / expand all icons.
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            icon_button_left(1, width as f32) + 18.0,
+            bar_y,
+        );
+        assert!(app.plugin.editor.collapsed.contains(&0));
+        assert_eq!(app.plugin.editor.rows(), vec![0]);
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-collapsed.bmp", &target.snapshot());
+        }
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            icon_button_left(2, width as f32) + 18.0,
+            bar_y,
+        );
+        assert!(app.plugin.editor.collapsed.is_empty());
+
+        // Ctrl+Z after formatting restores the unformatted text.
+        ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\"a\":1}");
+
+        // Drag selection from just after `{` to after `"a`.
+        let drag_y = PAD_TOP + 10.0;
+        ctx.input.pointer = Some((CODE_LEFT + 4.0, drag_y));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((CODE_LEFT + 22.0, drag_y));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.selection(), Some((1, 3)));
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-drag.bmp", &target.snapshot());
+        }
+
+        // Ctrl+C copies the selection; Ctrl+X cuts it; Ctrl+Z restores it.
+        ctx.input.push_shortcut(cpui::Shortcut::command('c'));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.plugin
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.message == "已复制到剪贴板")
+        );
+        ctx.input.push_shortcut(cpui::Shortcut::command('x'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\":1}");
+        assert!(
+            app.plugin
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.message == "已剪切到剪贴板")
+        );
+        ctx.input.push_shortcut(cpui::Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\"a\":1}");
+        assert_eq!(app.plugin.editor.selection(), Some((1, 3)));
+
+        // Click after `{`, extend a selection with Shift+Right, then copy via
+        // the toolbar's minify-copy icon (notice only; clipboard is offscreen).
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            CODE_LEFT + 4.0,
+            PAD_TOP + 10.0,
+        );
+        ctx.input.shift = true;
+        ctx.input.push_key(Key::Right);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(Key::Right);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.shift = false;
+        assert_eq!(app.plugin.editor.selection(), Some((1, 3)));
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-selection.bmp", &target.snapshot());
+        }
+        click(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            icon_button_left(4, width as f32) + 18.0,
+            bar_y,
+        );
+        assert!(
+            app.plugin
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.message == "已复制压缩 JSON")
+        );
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-copy.bmp", &target.snapshot());
+        }
+        // The toast timer is driven by `Instant` + `request_repaint_after`: an
+        // expired notice disappears on the next frame.
+        app.plugin.notice.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(10);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.plugin.notice.is_none());
+
+        // Light-theme default rendering of the same scene.
+        let mut light_target =
+            cpui::Offscreen::new(width as f32, height as f32, 1.0).expect("offscreen");
+        let mut light_ctx = cpui::Context::new(cpui::Theme::light());
+        let mut light_app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: None,
+        };
+        for _ in 0..5 {
+            light_ctx.frame(&mut light_target, &mut light_app);
+        }
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-light.bmp", &light_target.snapshot());
+        }
+
+        // Wheel scrolling must not be snapped back to the caret row.
+        let long_text = (0..60)
+            .map(|n| format!("  \"line{n}\": {n},"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut scroll_target =
+            cpui::Offscreen::new(width as f32, height as f32, 1.0).expect("offscreen");
+        let mut scroll_ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut scroll_app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: Some(long_text),
+        };
+        for _ in 0..5 {
+            scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        }
+        scroll_ctx.input.pointer = Some((300.0, 100.0));
+        scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        scroll_ctx.input.scroll = 3.0 * LINE_HEIGHT;
+        scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        assert_eq!(scroll_app.plugin.editor.scroll, 3);
+        scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        assert_eq!(
+            scroll_app.plugin.editor.scroll, 3,
+            "idle frames keep the wheel position"
+        );
+        scroll_ctx.input.scroll = -LINE_HEIGHT;
+        scroll_ctx.frame(&mut scroll_target, &mut scroll_app);
+        assert_eq!(scroll_app.plugin.editor.scroll, 2);
+        if let Some(dir) = &shots {
+            save_bmp(dir, "h-wheel.bmp", &scroll_target.snapshot());
+        }
     }
 }
