@@ -1,16 +1,22 @@
 [package]
 name = "kite-ext-json"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Kite 的 JSON 编辑器扩展：格式化、压缩、排序、转义与路径过滤"
+description = "Kite 的 JSON 编辑器扩展：格式化、压缩、转义、去注释、XML / TypeScript 转换与路径过滤（CPUI / 插件 ABI v1）"
 
 [lib]
 crate-type = ["cdylib"]
 
-# When this repository is built by kite-build-actions it is copied into
-# `extensions/<name>` of a kite checkout, so this path resolves to kite's SDK.
-# See README.md for local development instructions.
+# Standalone crate: built against the sibling Kite checkout (`../kite`) which provides
+# `kite-sdk` 0.2 (plugin ABI v1, CPUI 0.4.2). It is not a member of the Kite workspace.
+[workspace]
+
 [dependencies]
-kite-sdk = { path = "../../crates/kite-sdk" }
+kite-sdk = { path = "../kite/crates/kite-sdk" }
+cpui = "=0.4.2"
+
+[profile.release]
+opt-level = "s"
+strip = true
