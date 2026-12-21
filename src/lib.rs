@@ -1231,7 +1231,12 @@ impl JsonPlugin {
         }
 
         // ---- Focus, cursor shape and icon tooltip ----------------------------
-        if self.want_focus {
+        // `want_focus` covers the initial entry in the main window. When the
+        // user pressed Ctrl+D, the same plugin instance is rendered in a new
+        // (detached) window whose focus state is empty: re-acquire focus so
+        // typing lands in the editor right away (this canvas is the only
+        // focusable widget of the plugin).
+        if self.want_focus || !resp.focused() {
             ui.focus(&resp);
             self.want_focus = false;
             changed = true;
@@ -1284,7 +1289,7 @@ impl Plugin for JsonPlugin {
     const KEYWORD: &'static str = "json";
     const DESCRIPTION: &'static str =
         "JSON 格式化、压缩复制、去注释、XML / TypeScript 转换与路径过滤";
-    const VERSION: &'static str = "0.2.1";
+    const VERSION: &'static str = "0.2.2";
 
     fn new(_host: &HostApi) -> Self {
         Self::fresh()

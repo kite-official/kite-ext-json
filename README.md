@@ -117,7 +117,7 @@ Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」）。本�
 
 ## 与旧版 GPUI 的差异
 
-| 项目 | 旧版（GPUI，`kite-sdk` 0.1） | 0.2.1（CPUI 0.4.2 / 插件 ABI v1） |
+| 项目 | 旧版（GPUI，`kite-sdk` 0.1） | 0.2.2（CPUI 0.4.2 / 插件 ABI v1） |
 | --- | --- | --- |
 | 关键字 | `json` + 8 个别名；另有独立命令 `urlparams2json`（含别名） | 只有 `KEYWORD = "json"`，别名不可用；URL 参数转换并入 `json url …` 子模式 |
 | 宿主头部 | 旧截图包含旧宿主头部；插件面板约 752×614 | 头部、搜索参数行由新宿主绘制（不在插件控制内）；780×684 预览中插件面板约 756×582。新宿主给插件面板加了 12px 内边距，本版用 `-12px` 外边距把画布抵到圆角面板边缘以还原宽度；布局常量不变、随画布尺寸自适应 |
@@ -157,7 +157,7 @@ extensions/
 
 ## 本地开发与验证
 
-扩展是独立 Cargo 包，依赖同级检出的 Kite 源码（`../kite/crates/kite-sdk`），版本 `0.2.1`：
+扩展是独立 Cargo 包，依赖同级检出的 Kite 源码（`../kite/crates/kite-sdk`），版本 `0.2.2`：
 
 ```powershell
 cd D:\...\kite-ext-json
