@@ -1289,8 +1289,12 @@ impl Plugin for JsonPlugin {
     const KEYWORD: &'static str = "json";
     const DESCRIPTION: &'static str =
         "JSON 格式化、压缩复制、去注释、XML / TypeScript 转换与路径过滤";
-    const VERSION: &'static str = "0.2.2";
+    const VERSION: &'static str = "0.2.3";
 
+    const AUTHOR: &'static str = "Kite";
+    const ICON: &'static str = "Braces";
+    const ACCENT: u32 = 0xF59E0B;
+    const HOMEPAGE: &'static str = "https://github.com/kite-official/kite-ext-json";
     fn new(_host: &HostApi) -> Self {
         Self::fresh()
     }

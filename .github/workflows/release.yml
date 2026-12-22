@@ -24,9 +24,9 @@ jobs:
           path: ext
 
       # The extension is a standalone crate whose Cargo.toml points at
-      # `../kite/crates/kite-sdk` for `kite-sdk` 0.2 (plugin ABI v1, CPUI 0.4.2).
+      # `../kite/crates/kite-sdk` for `kite-sdk` 0.3 (plugin ABI v1, CPUI 0.4.2).
       # Keep this ref in sync with the SDK / CPUI version the extension targets.
-      - name: Checkout Kite (kite-sdk 0.2 / CPUI 0.4.2)
+      - name: Checkout Kite (kite-sdk 0.3 / CPUI 0.4.2)
         uses: actions/checkout@v4
         with:
           repository: kite-official/kite

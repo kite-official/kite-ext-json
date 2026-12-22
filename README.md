@@ -1,6 +1,6 @@
 # kite-ext-json
 
-Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」）。当前版本 **0.2.2**，面向 Kite v0.4.0：基于 `kite-sdk` 0.2（插件 ABI v1）与 CPUI 0.4.2，但**界面按旧版 GPUI 扩展重新实现**：整块编辑面板由 `ui.canvas` 自绘，恢复行号栏、语法着色、折叠箭头、选区、光标、底部 JS 过滤 + 8 个图标按钮和右下角提示条。
+Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」）。当前版本 **0.2.3**，面向 Kite v0.4.0：基于 `kite-sdk` 0.3（插件 ABI v1）与 CPUI 0.4.2，但**界面按旧版 GPUI 扩展重新实现**：整块编辑面板由 `ui.canvas` 自绘，恢复行号栏、语法着色、折叠箭头、选区、光标、底部 JS 过滤 + 8 个图标按钮和右下角提示条。
 
 ![JSON 编辑器截图](docs/screenshot.png)
 
@@ -111,7 +111,7 @@ Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」）。当�
 
 ## 与旧版 GPUI 的差异
 
-| 项目 | 旧版（GPUI，`kite-sdk` 0.1） | 0.2.2（CPUI 0.4.2 / 插件 ABI v1） |
+| 项目 | 旧版（GPUI，`kite-sdk` 0.1） | 0.2.3（CPUI 0.4.2 / 插件 ABI v1） |
 | --- | --- | --- |
 | 关键字 | `json` + 8 个别名；另有独立命令 `urlparams2json`（含别名） | 只有 `KEYWORD = "json"`，别名不可用；URL 参数转换并入 `json url …` 子模式 |
 | 宿主头部 | 旧版由宿主绘制搜索框与插件面板 | 当前宿主在插件视图只绘制顶部扩展标签头（名称、关键字、`×`、`Esc` 返回搜索、设置），**没有搜索参数输入行**；插件内容区填满宿主面板。宿主给面板加了 12px 内边距，本版用 `-12px` 外边距把画布抵到圆角面板边缘；布局常量不变、随画布尺寸自适应 |
@@ -140,10 +140,10 @@ Kite 的 **JSON 编辑器**扩展（复刻 uTools「JSON 编辑器」）。当�
 ## 兼容性与安装
 
 - **宿主**：Kite **v0.4.0** 及以上（Windows x64 MSVC）；
-- **依赖与 ABI**：`kite-sdk` 0.2（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_*` 六个符号）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
-- **当前版本**：**0.2.2**。旧版 GPUI 扩展 DLL（`kite-sdk` 0.1 / `kite_extension_entry_v1`）无法在 Kite v0.4.0 中加载。
+- **依赖与 ABI**：`kite-sdk` 0.3（Kite 插件 ABI v1：`Plugin` trait + `export_plugin!`，DLL 导出 `kite_plugin_*` 六个必选符号 + 可选 `kite_plugin_metadata` 元数据导出）、`cpui = "=0.4.2"`（必须与宿主精确一致）；
+- **当前版本**：**0.2.3**。旧版 GPUI 扩展 DLL（`kite-sdk` 0.1 / `kite_extension_entry_v1`）无法在 Kite v0.4.0 中加载。
 
-从本仓库的 [Releases](https://github.com/kite-official/kite-ext-json/releases) 下载 **v0.2.2**（或更新的 0.2.x）的 `kite-ext-json-windows-x64.zip`，解压得到 `kite_ext_json.dll`，放到 `%APPDATA%\Kite\extensions\`（或 `kite.exe` 同级目录的 `extensions\` 下）；也可以设置 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后宿主只扫描该目录，适合本地联调、隔离环境）：
+从本仓库的 [Releases](https://github.com/kite-official/kite-ext-json/releases) 下载 **v0.2.3**（或更新的 0.2.x）的 `kite-ext-json-windows-x64.zip`，解压得到 `kite_ext_json.dll`，放到 `%APPDATA%\Kite\extensions\`（或 `kite.exe` 同级目录的 `extensions\` 下）；也可以设置 `KITE_PLUGIN_DIR` 指向 DLL 所在目录（设置后宿主只扫描该目录，适合本地联调、隔离环境）：
 
 ```text
 kite.exe
@@ -153,11 +153,11 @@ extensions/
 
 > `v0.1.x` 的 Release 是旧版 GPUI 协议包，不能在 Kite v0.4.0 中加载；请认准 `v0.2.x`。
 
-重启 Kite，在 **设置 → 扩展管理** 中确认「JSON 编辑器 0.2.2」已加载；在搜索框输入 `json`（或 `json 参数`）后按 **Enter** 或点击搜索结果进入（见[打开与退出](#打开与退出)）。
+重启 Kite，在 **设置 → 扩展管理** 中确认「JSON 编辑器 0.2.3」已加载；在搜索框输入 `json`（或 `json 参数`）后按 **Enter** 或点击搜索结果进入（见[打开与退出](#打开与退出)）。
 
 ## 本地开发与验证
 
-本扩展版本 `0.2.2`，是独立 Cargo 包，依赖同级检出的 Kite 源码（`../kite/crates/kite-sdk`，`kite-sdk` 0.2）：
+本扩展版本 `0.2.3`，是独立 Cargo 包，依赖同级检出的 Kite 源码（`../kite/crates/kite-sdk`，`kite-sdk` 0.3）：
 
 ```powershell
 cd kite-ext-json
@@ -190,7 +190,7 @@ cargo build --release --target-dir target
 
 ## CI 与发布
 
-`.github/workflows/release.yml` 是自包含的 GitHub Actions 工作流（`windows-latest`），固定 Rust `1.100.0-x86_64-pc-windows-msvc`：检出本仓库到 `ext/`、`kite-official/kite`（`ref: main`，提供 `kite-sdk` 0.2 / CPUI 0.4.2）到 `kite/`，执行 `cargo test` 与 `cargo build --release`，把 `kite_ext_json.dll` 打包成 `kite-ext-json-windows-x64.zip` 并上传 artifact。
+`.github/workflows/release.yml` 是自包含的 GitHub Actions 工作流（`windows-latest`），固定 Rust `1.100.0-x86_64-pc-windows-msvc`：检出本仓库到 `ext/`、`kite-official/kite`（`ref: main`，提供 `kite-sdk` 0.3 / CPUI 0.4.2）到 `kite/`，执行 `cargo test` 与 `cargo build --release`，把 `kite_ext_json.dll` 打包成 `kite-ext-json-windows-x64.zip` 并上传 artifact。
 
 - 推送 `main`、PR 或手动 `workflow_dispatch`：运行测试与构建、上传 zip artifact（不创建 Release）；
 - 推送 `v*` 标签：额外创建 / 更新对应 GitHub Release 并挂上该 zip（需要 `contents: write`，工作流已声明）；
@@ -199,7 +199,7 @@ cargo build --release --target-dir target
 ## 目录结构
 
 ```text
-Cargo.toml                      包名、cdylib、kite-sdk 0.2 路径依赖、cpui = "=0.4.2"
+Cargo.toml                      包名、cdylib、kite-sdk 0.3 路径依赖、cpui = "=0.4.2"
 Cargo.lock                      固定依赖版本（cpui / cpui-render / cpui-icons 均为 0.4.2）
 src/lib.rs                      Plugin 实现、旧版色板/布局、CPUI 画布渲染、输入与工具栏状态、
                                 toast 定时、自动带入、离屏交互测试
