@@ -41,8 +41,31 @@ pub struct LineInfo {
     pub start: usize,
     /// Line text without the trailing newline.
     pub text: String,
-    /// Token spans covering `text` exactly, merged when adjacent and same kind.
+    /// Token spans covering `text` exactly. Quoted tokens stay separate.
     pub tokens: Vec<TokenSpan>,
+}
+
+impl LineInfo {
+    /// Document byte offsets for a JSON scalar or key, excluding surrounding quotes.
+    pub fn double_click_range_at(&self, byte: usize) -> Option<(usize, usize)> {
+        let token = self
+            .tokens
+            .iter()
+            .find(|t| (t.start..t.end).contains(&byte))?;
+        match token.kind {
+            TokenKind::Number | TokenKind::Keyword => {
+                return Some((self.start + token.start, self.start + token.end));
+            }
+            TokenKind::Punct | TokenKind::Plain => return None,
+            TokenKind::Key | TokenKind::String => {}
+        }
+        // An unfinished string can end in an escaped quote while being edited.
+        let inner = self.text[token.start + 1..token.end].strip_suffix('"')?;
+        if inner.bytes().rev().take_while(|&b| b == b'\\').count() % 2 != 0 {
+            return None;
+        }
+        Some((self.start + token.start + 1, self.start + token.end - 1))
+    }
 }
 
 /// Tokenise one line using the rules of the old GPUI `tokenize_line`:
@@ -100,7 +123,11 @@ pub fn tokenize_line(line: &str) -> Vec<TokenSpan> {
             } else {
                 TokenKind::String
             };
-            push(start, i, kind, &mut tokens);
+            tokens.push(TokenSpan {
+                start,
+                end: i,
+                kind,
+            });
         } else if byte.is_ascii_digit()
             || (byte == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
         {
@@ -514,6 +541,45 @@ impl Editor {
     pub fn selected_text(&self) -> Option<&str> {
         let (start, end) = self.selection()?;
         self.text.get(start..end)
+    }
+
+    /// Cut the selection, or one physical line without deleting folded children.
+    pub fn cut(&mut self) -> Option<String> {
+        if let Some(selected) = self.selected_text().map(str::to_owned) {
+            self.backspace();
+            return Some(selected);
+        }
+        if self.text.is_empty() {
+            return None;
+        }
+
+        let (line, _) = locate_line(&self.lines, self.cursor);
+        let start = self.lines[line].start;
+        let next = self.lines.get(line + 1);
+        let end = next.map_or(self.text.len(), |next| next.start);
+        // The last line has no following separator. Remove the preceding LF
+        // without prefixing it to the copied text. An empty line copies one LF.
+        let remove_from = if next.is_none() {
+            start.saturating_sub(1)
+        } else {
+            start
+        };
+        let copy_from = if start == end { remove_from } else { start };
+        let content = self.text[copy_from..end].to_owned();
+
+        self.push_undo();
+        self.text.replace_range(remove_from..end, "");
+        self.cursor = remove_from;
+        self.anchor = None;
+        self.preferred_col = None;
+        self.collapsed = self
+            .collapsed
+            .iter()
+            .filter(|&&row| row != line)
+            .map(|&row| if row > line { row - 1 } else { row })
+            .collect();
+        self.finish_edit();
+        Some(content)
     }
 
     pub fn rows(&self) -> Vec<usize> {
@@ -973,6 +1039,48 @@ mod tests {
     }
 
     #[test]
+    fn quoted_ranges_preserve_escapes_and_document_offsets() {
+        let text = "{\n  \"中文\": \"a\\\"b c\", \"path\": \"C:\\\\\"\n}";
+        let lines = build_lines(text);
+        let line = &lines[1];
+        for expected in ["中文", r#"a\"b c"#, r"C:\\"] {
+            let pos = line.text.find(expected).unwrap();
+            for byte in [pos - 1, pos, pos + expected.len()] {
+                let (start, end) = line.double_click_range_at(byte).unwrap();
+                assert_eq!(&text[start..end], expected);
+            }
+        }
+        assert_eq!(
+            line.double_click_range_at(line.text.find(':').unwrap()),
+            None
+        );
+        assert_eq!(
+            build_lines("\"\"")[0].double_click_range_at(0),
+            Some((1, 1))
+        );
+        for unfinished in ["\"", "\"abc", "\"abc\\\""] {
+            assert_eq!(build_lines(unfinished)[0].double_click_range_at(0), None);
+        }
+    }
+
+    #[test]
+    fn double_click_selects_whole_unquoted_values_without_delimiters() {
+        let text = "{\n  \"数据\": [null, true, false, 0, 42, -12.5e+3, 6E-2]\n}";
+        let lines = build_lines(text);
+        let line = &lines[1];
+        for value in ["null", "true", "false", "0", "42", "-12.5e+3", "6E-2"] {
+            let start = line.text.find(value).unwrap();
+            let end = start + value.len();
+            for byte in start..end {
+                let (a, b) = line.double_click_range_at(byte).unwrap();
+                assert_eq!(&text[a..b], value);
+            }
+            assert_eq!(line.double_click_range_at(start - 1), None);
+            assert_eq!(line.double_click_range_at(end), None);
+        }
+    }
+
+    #[test]
     fn tokenizes_keys_strings_numbers_keywords_and_punctuation() {
         let line = r#"  "name": "kite", "version": "0.3.4", "native": true, "n": -12.5e+2, "z": null, "f": false,"#;
         assert_eq!(kind_at(line, r#""name""#), TokenKind::Key);
@@ -1288,6 +1396,45 @@ mod tests {
         assert!(editor.backspace());
         assert_eq!(editor.text, "");
         assert!(!editor.backspace());
+    }
+
+    #[test]
+    fn cut_line_preserves_indentation_and_undo_restores_the_original_caret() {
+        for (text, cursor, copied, remainder, after) in [
+            ("a\nb", 0, "a\n", "b", 0),
+            ("a\n  中文\nb", 7, "  中文\n", "a\nb", 2),
+            ("a\n\nb", 2, "\n", "a\nb", 2),
+            ("a\nb", 3, "b", "a", 1),
+            ("a\n", 2, "\n", "a", 1),
+            ("唯一行", 3, "唯一行", "", 0),
+        ] {
+            let mut editor = Editor::new(text);
+            editor.cursor = cursor;
+            assert_eq!(editor.cut().as_deref(), Some(copied));
+            assert_eq!(editor.text, remainder);
+            assert_eq!(editor.cursor, after);
+            assert!(editor.undo());
+            assert_eq!(editor.text, text);
+            assert_eq!(editor.cursor, cursor);
+            assert!(!editor.can_undo());
+            assert!(editor.redo());
+            assert_eq!(editor.text, remainder);
+        }
+        let mut empty = Editor::new("");
+        assert_eq!(empty.cut(), None);
+        assert!(!empty.can_undo());
+    }
+
+    #[test]
+    fn cut_line_keeps_later_folds_and_never_cuts_hidden_children() {
+        let mut editor = Editor::new("0\n[\n  1\n]");
+        editor.toggle_fold(1);
+        assert_eq!(editor.cut().as_deref(), Some("0\n"));
+        assert!(editor.collapsed.contains(&0));
+        assert_eq!(editor.cut().as_deref(), Some("[\n"));
+        assert_eq!(editor.text, "  1\n]");
+        assert!(editor.undo());
+        assert!(editor.collapsed.contains(&0));
     }
 
     #[test]

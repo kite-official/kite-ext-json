@@ -1108,6 +1108,7 @@ pub(crate) fn url_params_to_json(input: &str) -> Result<(Json, usize), String> {
     }
     let mut root = Json::Object(Vec::new());
     let mut count = 0usize;
+    let mut budget = 65_536usize;
     for pair in trimmed.split('&') {
         if pair.is_empty() {
             continue;
@@ -1122,6 +1123,16 @@ pub(crate) fn url_params_to_json(input: &str) -> Result<(Json, usize), String> {
             continue;
         }
         let segments = parse_param_key(&key);
+        if segments.len() > 48 || count >= 4096 {
+            return Err("URL 参数过多或嵌套过深".into());
+        }
+        for segment in &segments {
+            let cost = match segment {
+                ParamSegment::Index(i) => i.saturating_add(1),
+                _ => 1,
+            };
+            budget = budget.checked_sub(cost).ok_or("URL 参数数组过大")?;
+        }
         insert_param(&mut root, &segments, Json::Str(value));
         count += 1;
     }

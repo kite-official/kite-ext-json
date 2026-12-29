@@ -1,16 +1,18 @@
 //! Kite 扩展：JSON 编辑器（复刻旧版 uTools JSON 编辑器）。
 //!
-//! 这是面向 `kite-sdk` 0.2（插件 ABI v1）与 CPUI 0.4.2 的版本，但界面不再使用
+//! 这是面向 `kite-sdk` 0.3（插件 ABI v1）与 CPUI 0.4.2 的版本，但界面不再使用
 //! `textarea`：整块编辑面板由 `ui.canvas` 自绘，以还原旧版 GPUI 扩展的布局与交互：
 //! * 58px 行号栏、折叠箭头、细竖线、13px 等宽语法着色、选区与琥珀色光标；
 //! * 底部 38px 工具条：`this` + JS 过滤输入框 + 8 个旧版矢量图标按钮；
 //! * 右下角绿色 / 红色提示条，3.2 秒（错误 4.8 秒）后自动消失；
-//! * 点击 / 拖选、方向键、Home / End、PageUp / PageDown、Ctrl+A/C/V/X、撤销 / 重做、
+//! * 点击 / 拖选、方向键、Home / End、PageUp / PageDown、Ctrl（macOS 为 ⌘）+ A/C/V/X、撤销 / 重做、
 //!   Enter / Tab、IME 组合输入与滚轮滚动；
 //! * JS 过滤实时切换为只读预览，清空过滤（或点击编辑区）恢复编辑；
 //! * 纯逻辑（着色区间、折叠、光标、选区等）在 `src/editor.rs`，JSON 转换在 `src/json_core.rs`。
 
 mod editor;
+mod find;
+mod import;
 mod json_core;
 
 use std::borrow::Cow;
@@ -29,7 +31,7 @@ use json_core::{
     Json, escape_as_json_string, eval_filter, format_minified, format_pretty, json_to_typescript,
     json_to_xml, parse_json, strip_json_comments, url_params_to_json,
 };
-use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin};
+use kite_sdk::{HostApi, Plugin, PluginCtx, export_plugin, panel};
 
 // ---------------------------------------------------------------------------
 // Old GPUI palette (dark) and matching light palette
@@ -70,26 +72,25 @@ struct Palette {
 impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
-            // Every colour below is the exact constant from the old GPUI `lib.rs`.
             Self {
-                editor_bg: Color::hex(0x1E1E1E),
-                bar_bg: Color::hex(0x303133),
-                filter_bg: Color::hex(0x515151),
+                editor_bg: Color::hex(0x191D26),
+                bar_bg: Color::hex(0x232936),
+                filter_bg: Color::hex(0x151A23),
                 icon: Color::hex(0xE2E2E2),
                 icon_hover: Color::hex(0x3C3D40),
                 icon_active: Color::hex(0x28292B),
-                gutter: Color::hex(0x858585),
-                gutter_active: Color::hex(0xC6C6C6),
+                gutter: Color::hex(0x909CB2),
+                gutter_active: Color::hex(0xFBCD87),
                 fold: Color::hex(0xC5C5C5),
-                gutter_sep: Color::hex(0x2B2B2B),
+                gutter_sep: Color::hex(0x323A49),
                 text: Color::hex(0xE6EAF2),
                 accent: Color::hex(AMBER),
                 success: Color::hex(0x34D399),
                 danger: Color::hex(0xFF8A8A),
                 json_key: Color::hex(0x9CDCFE),
-                json_string: Color::hex(0xCE9178),
-                json_number: Color::hex(0xB5CEA8),
-                json_keyword: Color::hex(0x569CD6),
+                json_string: Color::hex(0x92DEBD),
+                json_number: Color::hex(0xFBCD87),
+                json_keyword: Color::hex(0xC7A3F9),
                 json_punct: Color::hex(0xD4D4D4),
                 selection: Color::hex(0x264F78).alpha(0.8),
                 toast_bg: Color::hex(0x252526),
@@ -104,13 +105,13 @@ impl Palette {
             // the same roles and contrast on the light launcher.
             Self {
                 editor_bg: Color::hex(0xFFFFFF),
-                bar_bg: Color::hex(0xEEF1F6),
-                filter_bg: Color::hex(0xE2E7F0),
+                bar_bg: Color::hex(0xF5F7FB),
+                filter_bg: Color::hex(0xFFFFFF),
                 icon: Color::hex(0x3D4554),
                 icon_hover: Color::hex(0xDCE2EC),
                 icon_active: Color::hex(0xC8D0DE),
                 gutter: Color::hex(0x7C8494),
-                gutter_active: Color::hex(0x303744),
+                gutter_active: Color::hex(0xA95509),
                 fold: Color::hex(0x687181),
                 gutter_sep: Color::hex(0xE4E8EF),
                 text: Color::hex(0x24292F),
@@ -118,8 +119,8 @@ impl Palette {
                 success: Color::hex(0x0E8A63),
                 danger: Color::hex(0xCF3F45),
                 json_key: Color::hex(0x0451A5),
-                json_string: Color::hex(0xA31515),
-                json_number: Color::hex(0x098658),
+                json_string: Color::hex(0x087355),
+                json_number: Color::hex(0xAB4E08),
                 json_keyword: Color::hex(0x8250DF),
                 json_punct: Color::hex(0x57606A),
                 selection: Color::hex(0xB6D7FF).alpha(0.9),
@@ -191,7 +192,7 @@ const SAMPLE_JSON: &str = r#"{
   ]
 }"#;
 
-const FILTER_PLACEHOLDER: &str = "JS 过滤; 示例 \".key.subkey\"、\"[0][1]\"、\".map(x=>x.val)\"";
+const FILTER_PLACEHOLDER: &str = "过滤路径，例如 .items[0].name";
 const URL_HINT: &str = "输入 a=1&b=2 形式的 URL 参数后自动转换";
 
 // ---------------------------------------------------------------------------
@@ -316,6 +317,9 @@ fn load_from_query(query: &str) -> (String, Option<(String, bool)>) {
             ),
         };
     }
+    if let Some((json, kind)) = import::convert(query) {
+        return (json, Some((format!("已将 {kind} 转换为 JSON"), false)));
+    }
     match parse_json(query) {
         Ok(value) => (
             format_pretty(&value, 2),
@@ -341,6 +345,9 @@ fn initial_content(query: &str, clipboard: Option<&str>) -> (String, Option<(Str
                 ),
                 Some(("已从剪贴板载入并格式化 JSON".to_string(), false)),
             );
+        }
+        if let Some((json, kind)) = import::convert(text) {
+            return (json, Some((format!("已从剪贴板转换 {kind}"), false)));
         }
     }
     (SAMPLE_JSON.to_string(), None)
@@ -482,6 +489,7 @@ impl Notice {
 
 struct JsonPlugin {
     editor: Editor,
+    find: find::Find,
     filter: FilterField,
     focus: Focus,
     notice: Option<Notice>,
@@ -492,8 +500,11 @@ struct JsonPlugin {
     /// 第一帧请求把键盘焦点交给自绘画布。
     want_focus: bool,
     press: Option<Press>,
+    last_token_click: Option<(usize, usize)>,
     scroll_accum: f32,
     last_rect: Rect,
+    #[cfg(test)]
+    first_row_x: Vec<f32>,
     /// Last filter error shown in the toast. Keeping it lets a persistent
     /// read-only error preview re-render without resetting the toast timer.
     preview_error: Option<String>,
@@ -507,6 +518,7 @@ impl JsonPlugin {
     fn fresh() -> Self {
         Self {
             editor: Editor::new(""),
+            find: find::Find::default(),
             filter: FilterField::default(),
             focus: Focus::Editor,
             notice: None,
@@ -515,8 +527,11 @@ impl JsonPlugin {
             pristine: true,
             want_focus: true,
             press: None,
+            last_token_click: None,
             scroll_accum: 0.0,
             last_rect: empty_rect(),
+            #[cfg(test)]
+            first_row_x: Vec::new(),
             preview_error: None,
         }
     }
@@ -586,6 +601,7 @@ impl JsonPlugin {
             self.pristine = true;
             self.want_focus = true;
             self.press = None;
+            self.last_token_click = None;
             self.scroll_accum = 0.0;
             self.preview_error = None;
             self.notice = notice.map(|(message, is_error)| Notice {
@@ -605,11 +621,13 @@ impl JsonPlugin {
         self.last_query = query.to_string();
         if self.pristine && !query.trim().is_empty() {
             let (text, notice) = load_from_query(query);
+            self.find.close();
             self.editor.reset(text, 0);
             self.filter = FilterField::default();
             self.focus = Focus::Editor;
             self.want_focus = true;
             self.press = None;
+            self.last_token_click = None;
             self.scroll_accum = 0.0;
             self.preview_error = None;
             self.notice = notice.map(|(message, is_error)| Notice {
@@ -741,6 +759,25 @@ impl JsonPlugin {
         Some(line.start + byte)
     }
 
+    fn double_click_range_at(
+        &self,
+        metrics: &PaintMetrics,
+        x: f32,
+        y: f32,
+    ) -> Option<(usize, usize)> {
+        if y < PAD_TOP || y >= metrics.editor_h || x < CODE_LEFT {
+            return None;
+        }
+        let row = ((y - PAD_TOP) / LINE_HEIGHT) as usize;
+        let line = self.editor.lines.get(*metrics.display_rows.get(row)?)?;
+        let xs = metrics.row_x.get(row)?;
+        // Hit the character under the pointer, not the nearest caret boundary.
+        let col = xs
+            .partition_point(|&edge| edge <= x - CODE_LEFT)
+            .checked_sub(1)?;
+        line.double_click_range_at(byte_from_char_index(&line.text, col))
+    }
+
     fn fold_line_at(&self, metrics: &PaintMetrics, x: f32, y: f32) -> Option<usize> {
         if x < GUTTER_WIDTH - 22.0 || x >= GUTTER_WIDTH || y < 0.0 || y >= metrics.editor_h {
             return None;
@@ -766,6 +803,19 @@ impl JsonPlugin {
             return self.handle_filter_keys(ui, resp, shift);
         }
 
+        if ui.key_pressed_on(resp, Key::Cut)
+            || (resp.focused() && ui.shortcut_pressed(cpui::Shortcut::new('x').ctrl()))
+        {
+            if self.filter.text.trim().is_empty()
+                && let Some(content) = self.editor.cut()
+            {
+                ui.copy_text(content);
+                self.pristine = false;
+                self.set_notice("已剪切到剪贴板", false);
+            }
+            return true;
+        }
+
         // The old `on_input_event` cleared the filter for any editor key.
         let mut changed = false;
         if !self.filter.text.is_empty() {
@@ -786,16 +836,6 @@ impl JsonPlugin {
             if let Some(content) = content {
                 ui.copy_text(content);
                 self.set_notice("已复制到剪贴板", false);
-            }
-            return true;
-        }
-        if ui.key_pressed_on(resp, Key::Cut) {
-            if let Some((start, end)) = self.editor.selection() {
-                let content = self.editor.text[start..end].to_string();
-                ui.copy_text(content);
-                self.editor.backspace();
-                self.pristine = false;
-                self.set_notice("已剪切到剪贴板", false);
             }
             return true;
         }
@@ -984,6 +1024,42 @@ impl JsonPlugin {
             Some(filter_result(&self.editor.text, filter_trimmed))
         };
         self.sync_preview_error(&preview_result);
+        let was_finding = self.find.open;
+        let preview = preview_result
+            .as_ref()
+            .and_then(|result| result.as_deref().ok());
+        let reveal = self.find.bar(
+            ui,
+            preview.unwrap_or(&self.editor.text),
+            if preview_result.is_none() {
+                self.editor.selection()
+            } else {
+                None
+            },
+            if preview_result.is_none() {
+                self.editor.cursor
+            } else {
+                0
+            },
+        );
+        if self.find.open {
+            self.press = None;
+            self.last_token_click = None;
+            if let Some(start) = reveal
+                && preview_result.is_none()
+            {
+                let (line, _) = locate_line(&self.editor.lines, start);
+                self.editor.collapsed.retain(|&opening| {
+                    opening >= line
+                        || !matches!(self.editor.folds[opening], Some(end) if line <= end)
+                });
+                self.editor.anchor = Some(start);
+                self.editor.cursor = start + self.find.query.len();
+                self.editor.preferred_col = None;
+            }
+        } else if was_finding {
+            self.want_focus = true;
+        }
         let (resp, metrics) = {
             let (display_lines, display_rows, editable): (Cow<'_, [LineInfo]>, Vec<usize>, bool) =
                 match &preview_result {
@@ -1001,12 +1077,12 @@ impl JsonPlugin {
                         (Cow::Borrowed(&self.editor.lines), rows, true)
                     }
                 };
-            let selection = if editable {
+            let selection = if editable && !self.find.open {
                 self.editor.selection()
             } else {
                 None
             };
-            let show_caret = editable && self.focus == Focus::Editor;
+            let show_caret = editable && self.focus == Focus::Editor && !self.find.open;
             let notice_for_paint: Option<(&str, bool)> = self
                 .notice
                 .as_ref()
@@ -1019,6 +1095,8 @@ impl JsonPlugin {
             };
             let model = Render {
                 palette,
+                find: &self.find,
+                reveal,
                 lines: display_lines.as_ref(),
                 display_rows: &display_rows,
                 folds,
@@ -1031,11 +1109,11 @@ impl JsonPlugin {
                 filter_text: &self.filter.text,
                 filter_cursor: self.filter.cursor,
                 filter_selection: self.filter.selection(),
-                filter_focused: self.focus == Focus::Filter,
+                filter_focused: self.focus == Focus::Filter && !self.find.open,
                 notice: notice_for_paint,
                 hover_icon: hover_icon_for_paint,
                 pressed_icon,
-                preedit: &preedit,
+                preedit: if self.find.open { "" } else { &preedit },
             };
             let mut metrics = PaintMetrics::default();
             let resp = ui
@@ -1050,6 +1128,10 @@ impl JsonPlugin {
 
         // The locally clamped scroll offset from this frame's paint.
         self.editor.scroll = metrics.scroll;
+        #[cfg(test)]
+        if let Some(xs) = metrics.row_x.first() {
+            self.first_row_x.clone_from(xs);
+        }
         let mut changed = false;
         // Only bring the caret back into view when an edit / navigation /
         // pointer action asks for it. Free wheel scrolling must not be snapped
@@ -1068,6 +1150,11 @@ impl JsonPlugin {
             && let Some((lx, ly)) = local
             && in_card(lx, ly)
         {
+            if self.find.open {
+                self.find.close();
+                self.want_focus = true;
+                changed = true;
+            }
             if ly >= bar_top {
                 if let Some(action) = icon_at(lx, ly, w, h) {
                     self.press = Some(Press::Icon(action));
@@ -1151,9 +1238,27 @@ impl JsonPlugin {
             }
         }
 
-        // ---- Pointer: release (run a toolbar action if it ended on its icon) --
+        // ---- Pointer: release ------------------------------------------------
         if input_released {
-            if let Some(Press::Icon(action)) = self.press
+            // CPUI counts nearby presses on the whole canvas, including drags.
+            // Only pair two plain clicks on the same JSON token.
+            let previous = self.last_token_click.take();
+            if matches!(self.press, Some(Press::Editor { .. }))
+                && resp.clicked()
+                && !shift
+                && self.editor.selection().is_none()
+                && let Some((lx, ly)) = local
+                && let Some((start, end)) = self.double_click_range_at(&metrics, lx, ly)
+            {
+                if resp.clicks() >= 2 && previous == Some((start, end)) {
+                    self.editor.anchor = Some(start);
+                    self.editor.cursor = end;
+                    ensure_caret = true;
+                    changed = true;
+                } else {
+                    self.last_token_click = Some((start, end));
+                }
+            } else if let Some(Press::Icon(action)) = self.press
                 && let Some((lx, ly)) = local
                 && in_card(lx, ly)
                 && icon_at(lx, ly, w, h) == Some(action)
@@ -1185,7 +1290,7 @@ impl JsonPlugin {
         }
 
         // ---- Keyboard --------------------------------------------------------
-        if self.handle_keys(ui, &resp, metrics.page_rows.max(1), shift) {
+        if !self.find.open && self.handle_keys(ui, &resp, metrics.page_rows.max(1), shift) {
             changed = true;
             if self.focus == Focus::Editor {
                 ensure_caret = true;
@@ -1193,7 +1298,9 @@ impl JsonPlugin {
         }
 
         // ---- Typed / pasted / IME-committed text -----------------------------
-        if let Some(ime) = ui.ime_on(&resp) {
+        if !self.find.open
+            && let Some(ime) = ui.ime_on(&resp)
+        {
             let typed = ime.text().to_string();
             if !typed.is_empty() {
                 if self.focus == Focus::Filter {
@@ -1207,7 +1314,13 @@ impl JsonPlugin {
                         self.filter.clear();
                     }
                     self.clear_notice();
-                    self.editor.insert(&typed);
+                    let whole = self.editor.text.is_empty()
+                        || self.editor.selection() == Some((0, self.editor.text.len()));
+                    if ime.pasted() && whole && let Some((json, _)) = import::convert(&typed) {
+                        self.editor.insert(&json);
+                    } else {
+                        self.editor.insert(&typed);
+                    }
                     self.pristine = false;
                     ensure_caret = true;
                     changed = true;
@@ -1234,9 +1347,8 @@ impl JsonPlugin {
         // `want_focus` covers the initial entry in the main window. When the
         // user pressed Ctrl+D, the same plugin instance is rendered in a new
         // (detached) window whose focus state is empty: re-acquire focus so
-        // typing lands in the editor right away (this canvas is the only
-        // focusable widget of the plugin).
-        if self.want_focus || !resp.focused() {
+        // typing lands in the editor unless the find field owns the keyboard.
+        if !self.find.open && (self.want_focus || !resp.focused()) {
             ui.focus(&resp);
             self.want_focus = false;
             changed = true;
@@ -1289,7 +1401,7 @@ impl Plugin for JsonPlugin {
     const KEYWORD: &'static str = "json";
     const DESCRIPTION: &'static str =
         "JSON 格式化、压缩复制、去注释、XML / TypeScript 转换与路径过滤";
-    const VERSION: &'static str = "0.2.3";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUTHOR: &'static str = "Kite";
     const ICON: &'static str = "Braces";
@@ -1301,10 +1413,54 @@ impl Plugin for JsonPlugin {
 
     fn ui(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx<'_>) {
         self.sync_query(ctx.query(), ui);
-        // The host wraps plugins in a rounded, 12px-padded panel. Pull the
-        // canvas back out to that panel's edges so the editor fills the old
-        // ~756px-wide content region (the host clips it to its rounded box).
-        ui.column().fill().m(-12.0).children(|ui| self.body(ui));
+        use cpui::IconName;
+        let compact = ui.available_width() < 530.;
+        panel::workspace(ui, 0x985413, 0xF6BB6A, |ui| {
+            if !self.find.open {
+                let filtering = !self.filter.text.trim().is_empty();
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if filtering {
+                        panel::label(ui, IconName::Filter, "筛选预览");
+                        ui.text("只读").muted().text_sm().w_fill();
+                    } else {
+                        panel::label(ui, IconName::FileJson, "文档");
+                        let summary = if compact {
+                            format!("{} 行", self.editor.lines.len())
+                        } else {
+                            format!("{} 行  ·  {} 字节", self.editor.lines.len(), self.editor.text.len())
+                        };
+                        ui.text(summary).text_sm().muted().w_fill();
+                    }
+                    if ui.button("查找").icon(IconName::Search).small().ghost().clicked() {
+                        self.find.requested = true;
+                    }
+                    if filtering {
+                        if ui.button("返回编辑").small().clicked() {
+                            self.filter = FilterField::default();
+                            self.focus = Focus::Editor;
+                            self.want_focus = true;
+                        }
+                    } else if ui.button("格式化").icon(IconName::Format).small().clicked() {
+                        self.run_tool(ToolAction::Format, ui);
+                    }
+                    if ui.button("复制").icon(IconName::Copy).small().primary().clicked() {
+                        if self.filter.text.trim().is_empty() {
+                            ui.copy_text(self.editor.text.clone());
+                            self.set_notice("已复制文档", false);
+                        } else {
+                            match filter_result(&self.editor.text, &self.filter.text) {
+                                Ok(text) => {
+                                    ui.copy_text(text);
+                                    self.set_notice("已复制筛选结果", false);
+                                }
+                                Err(error) => self.set_notice(error, true),
+                            }
+                        }
+                    }
+                });
+            }
+            self.body(ui);
+        });
     }
 }
 
@@ -1316,6 +1472,8 @@ export_plugin!(JsonPlugin);
 
 struct Render<'a> {
     palette: Palette,
+    find: &'a find::Find,
+    reveal: Option<usize>,
     lines: &'a [LineInfo],
     display_rows: &'a [usize],
     folds: &'a [Option<usize>],
@@ -1365,7 +1523,17 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
     let bar_top = editor_h;
     let page_rows = (((editor_h - PAD_TOP * 2.0) / LINE_HEIGHT).floor().max(1.0)) as usize;
     let total_rows = m.display_rows.len();
-    let scroll = m.scroll.min(total_rows.saturating_sub(page_rows));
+    let mut scroll = m.scroll.min(total_rows.saturating_sub(page_rows));
+    if let Some(start) = m.reveal {
+        let (line, _) = locate_line(m.lines, start);
+        if let Ok(row) = m.display_rows.binary_search(&line)
+            && !(scroll..scroll + page_rows).contains(&row)
+        {
+            scroll = row
+                .saturating_sub(page_rows / 2)
+                .min(total_rows.saturating_sub(page_rows));
+        }
+    }
     let code_right = (w - CODE_RIGHT_PAD).max(CODE_LEFT);
     let palette = m.palette;
 
@@ -1385,6 +1553,8 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
 
     // Rounded panel background, then the gutter divider.
     p.rounded(Rect::new(0.0, 0.0, w, h), CARD_RADIUS, palette.editor_bg);
+    p.rounded(Rect::new(0.0, 0.0, GUTTER_WIDTH, editor_h),
+        [CARD_RADIUS, 0., 0., 0.], palette.bar_bg);
     p.rect(
         Rect::new(GUTTER_WIDTH, 0.0, 1.0, editor_h),
         palette.gutter_sep,
@@ -1407,12 +1577,35 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
         };
         let y = PAD_TOP + (row - scroll) as f32 * LINE_HEIGHT;
         let code_text_y = y + CODE_TEXT_DY;
-        let xs = x_positions(&line.text, |prefix| p.measure(mono, prefix));
+        let mut xs = x_positions(&line.text, |prefix| p.measure(mono, prefix));
+        let line_end = line.start + line.text.len();
+        let max_rel = (code_right - CODE_LEFT).max(0.0);
+        let hits = &m.find.hits;
+        // Pan just the active line when the match would be clipped on the right.
+        if let Some(&hit) = hits.get(m.find.current)
+            && (line.start..line_end).contains(&hit)
+        {
+            let start = char_index_from_byte(&line.text, hit - line.start);
+            let end = char_index_from_byte(&line.text, hit - line.start + m.find.query.len());
+            if xs[end] > max_rel {
+                let shift = (xs[end] - max_rel + 12.0).min(xs[start]);
+                for x in &mut xs {
+                    *x -= shift;
+                }
+            }
+        }
         metrics.row_x.push(xs.clone());
         metrics.display_rows.push(orig);
 
-        let active_line = m.show_caret && orig == cursor_line;
+        let active_line = (m.show_caret && orig == cursor_line)
+            || hits
+                .get(m.find.current)
+                .is_some_and(|hit| (line.start..line_end).contains(hit));
 
+        if active_line {
+            p.rect(Rect::new(1., y, w - 2., LINE_HEIGHT), palette.accent.alpha(0.08));
+            p.rect(Rect::new(1., y, 2., LINE_HEIGHT), palette.accent);
+        }
         // Line number: right-aligned in the old 30px box at x = 4.
         let label = (orig + 1).to_string();
         let label_width = p.measure(number_font, &label);
@@ -1441,6 +1634,31 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
             }
         }
 
+        // Hits are sorted byte offsets. Visit only those on this visible line.
+        let first = hits.partition_point(|&hit| hit < line.start);
+        for (index, &hit) in hits
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|&(_, &hit)| hit < line_end)
+        {
+            let start = char_index_from_byte(&line.text, hit - line.start);
+            let end = char_index_from_byte(&line.text, hit - line.start + m.find.query.len());
+            let x0 = xs[start].clamp(0.0, max_rel);
+            let x1 = xs[end].clamp(0.0, max_rel);
+            if x1 > x0 {
+                let current = index == m.find.current;
+                let tint = Color::hex(AMBER).alpha(if current { 0.52 } else { 0.19 });
+                p.rect(Rect::new(CODE_LEFT + x0, y, x1 - x0, LINE_HEIGHT), tint);
+                if current {
+                    p.rect(
+                        Rect::new(CODE_LEFT + x0, y + LINE_HEIGHT - 2.0, x1 - x0, 2.0),
+                        palette.accent,
+                    );
+                }
+            }
+        }
+
         // Selection under the text.
         if m.editable
             && let Some(selection) = m.selection
@@ -1462,9 +1680,9 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
         }
 
         // Syntax-coloured tokens, clipped to the right edge of the panel.
-        let max_rel = (code_right - CODE_LEFT).max(0.0);
+        let first_visible = xs.partition_point(|&x| x < 0.0);
         for token in &line.tokens {
-            let c0 = char_index_from_byte(&line.text, token.start);
+            let c0 = char_index_from_byte(&line.text, token.start).max(first_visible);
             let c1 = char_index_from_byte(&line.text, token.end);
             let x0 = xs.get(c0).copied().unwrap_or(max_rel);
             if x0 >= max_rel {
@@ -1478,11 +1696,12 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
                 continue;
             }
             let end_byte = byte_from_char_index(&line.text, draw_end);
-            if end_byte > token.start {
+            let start_byte = byte_from_char_index(&line.text, c0);
+            if end_byte > start_byte {
                 p.text(
                     mono,
                     (CODE_LEFT + x0, code_text_y),
-                    &line.text[token.start..end_byte],
+                    &line.text[start_byte..end_byte],
                     palette.token(token.kind),
                 );
             }
@@ -1530,6 +1749,7 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
         [0.0, 0.0, CARD_RADIUS, CARD_RADIUS],
         palette.bar_bg,
     );
+    p.rect(Rect::new(0., bar_top, w, 1.), palette.gutter_sep);
     // `this` label.
     let this_w = p.measure(this_font, "this");
     p.text(
@@ -1546,8 +1766,14 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
     let filter_text_y = bar_top + 11.0;
     let avail = (filter_w - 16.0).max(0.0);
     if filter_w > 0.0 {
-        p.rect(
-            Rect::new(filter_x, bar_top, filter_w, BAR_HEIGHT),
+        p.rounded(
+            Rect::new(filter_x, bar_top + 4., filter_w, BAR_HEIGHT - 8.),
+            6.,
+            if m.filter_focused { palette.accent } else { palette.gutter_sep },
+        );
+        p.rounded(
+            Rect::new(filter_x + 1., bar_top + 5., (filter_w - 2.).max(0.), BAR_HEIGHT - 10.),
+            5.,
             palette.filter_bg,
         );
     }
@@ -1630,7 +1856,7 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
     // Toolbar buttons.
     for (index, action) in TOOL_ACTIONS.iter().enumerate() {
         let bx = icon_button_left(index, w);
-        let button_rect = Rect::new(bx, bar_top, ICON_BUTTON_WIDTH, ICON_BUTTON_HEIGHT);
+        let button_rect = Rect::new(bx + 3., bar_top + 4., ICON_BUTTON_WIDTH - 6., ICON_BUTTON_HEIGHT - 8.);
         let (bg, is_custom) = if m.pressed_icon == Some(*action) {
             (palette.icon_active, true)
         } else if m.hover_icon == Some(*action) {
@@ -1639,17 +1865,7 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
             (palette.bar_bg, false)
         };
         if is_custom {
-            let radii = [
-                0.0,
-                0.0,
-                if index == TOOL_COUNT - 1 {
-                    CARD_RADIUS
-                } else {
-                    0.0
-                },
-                0.0,
-            ];
-            p.rounded(button_rect, radii, bg);
+            p.rounded(button_rect, 6., bg);
         }
         if index == 4 {
             let sx = bx - SEPARATOR_WIDTH;
@@ -1683,9 +1899,10 @@ fn paint_editor(p: &mut Painter<'_>, m: &Render<'_>, metrics: &mut PaintMetrics)
         } else {
             palette.success
         };
-        p.rounded(Rect::new(x, y, box_w, box_h), 0.0, border);
-        p.rect(
+        p.rounded(Rect::new(x, y, box_w, box_h), 8., border);
+        p.rounded(
             Rect::new(x + 1.0, y + 1.0, (box_w - 2.0).max(0.0), box_h - 2.0),
+            7.,
             palette.toast_bg,
         );
         p.text(font, (x + 11.0, y + 7.5), &text, ink);
@@ -2182,6 +2399,208 @@ mod tests {
         println!("wrote {}", path.display());
     }
 
+    fn click(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut Harness,
+        x: f32,
+        y: f32,
+    ) {
+        ctx.input.pointer = Some((x, y));
+        ctx.frame(target, app);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(target, app);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(target, app);
+        ctx.frame(target, app);
+    }
+
+    #[test]
+    fn find_navigates_folded_unicode_without_editing_the_document() {
+        use cpui::Shortcut;
+        let document = format!(
+            "{{\n  \"items\": [\n{}\n  ],\n  \"other\": [\n    0\n  ]\n}}",
+            (0..24)
+                .map(|i| format!("    {{\"deptName\": \"车间{i}\"}}"))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        );
+        let mut target = cpui::Offscreen::new(732., 360., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: Some(document.clone()),
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        app.plugin.editor.toggle_fold(1);
+        app.plugin.editor.toggle_fold(27);
+        ctx.input.push_shortcut(Shortcut::new('f').ctrl());
+        ctx.frame(&mut target, &mut app);
+        assert!(app.plugin.find.open);
+        ctx.input.text.push_str("DEPTname");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.hits.len(), 24);
+        assert_eq!(app.plugin.editor.selected_text(), Some("deptName"));
+        assert!(!app.plugin.editor.collapsed.contains(&1));
+        assert!(app.plugin.editor.collapsed.contains(&27));
+        ctx.input.shift = true;
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.current, 23);
+        assert!(app.plugin.editor.scroll > 0);
+        ctx.input.shift = false;
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.current, 0);
+        ctx.frame(&mut target, &mut app);
+        if let Some(dir) = std::env::var_os("KITE_JSON_SHOT_DIR") {
+            save_bmp(std::path::Path::new(&dir), "h-find.bmp", &target.snapshot());
+        }
+        click(&mut ctx, &mut target, &mut app, 644., 20.);
+        assert_eq!(app.plugin.find.current, 1);
+        click(&mut ctx, &mut target, &mut app, 590., 20.);
+        assert_eq!(app.plugin.find.current, 0);
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.push_str("车间23");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.hits.len(), 1);
+        assert_eq!(app.plugin.editor.selected_text(), Some("车间23"));
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.plugin.find.open);
+        assert_eq!(app.plugin.editor.text, document);
+        assert!(!app.plugin.editor.can_undo());
+
+        // The selected single-line text seeds a new search.
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.query, "车间23");
+        ctx.input.text.push_str("未找到");
+        ctx.frame(&mut target, &mut app);
+        assert!(app.plugin.find.hits.is_empty());
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, document);
+        click(&mut ctx, &mut target, &mut app, 699., 20.);
+        assert!(!app.plugin.find.open);
+    }
+
+    #[test]
+    fn find_in_filter_preview_keeps_the_expression_and_source() {
+        let mut target = cpui::Offscreen::new(480., 280., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+        let mut app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: None,
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        click(&mut ctx, &mut target, &mut app, 80., 260.);
+        ctx.input.text.push_str(".features");
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(cpui::Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.text.push_str("search");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.find.hits, vec![5]);
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.focus, Focus::Filter);
+        assert_eq!(app.plugin.filter.text, ".features");
+        assert_eq!(app.plugin.editor.text, SAMPLE_JSON);
+        assert_eq!(app.plugin.editor.cursor, 0);
+    }
+
+    #[test]
+    fn double_click_selects_keys_string_contents_and_unquoted_values() {
+        let mut target = cpui::Offscreen::new(920.0, 240.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let text = r#"{"features":["detached-window","0.3.4","中文 \"值\"",null,true,false,0,-12.5e+3,""]}"#;
+        let mut app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: Some(text.into()),
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        for (hit, expected) in [
+            ("-", Some("detached-window")),
+            (".3", Some("0.3.4")),
+            ("值", Some(r#"中文 \"值\""#)),
+            ("ull", Some("null")),
+            ("rue", Some("true")),
+            ("alse", Some("false")),
+            ("0,-", Some("0")),
+            ("+3", Some("-12.5e+3")),
+            (",true", None),
+            (":", None),
+            ("\"\"]", None),
+            ("tures", Some("features")),
+        ] {
+            let col = text[..text.find(hit).unwrap()].chars().count();
+            let xs = &app.plugin.first_row_x;
+            let x = CODE_LEFT + (xs[col] + xs[col + 1]) * 0.5;
+            let y = PAD_TOP + LINE_HEIGHT * 0.5;
+            click(&mut ctx, &mut target, &mut app, x, y);
+            assert_eq!(app.plugin.editor.selection(), None);
+            click(&mut ctx, &mut target, &mut app, x, y);
+            assert_eq!(app.plugin.editor.selected_text(), expected, "hit: {hit}");
+            if hit == "\"\"]" {
+                assert_eq!(app.plugin.editor.cursor, text.find(hit).unwrap() + 1);
+            }
+        }
+        ctx.input.text.push_str("功能");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, text.replace("features", "功能"));
+    }
+
+    #[test]
+    fn cut_shortcuts_copy_one_line_and_leave_find_and_filter_input_alone() {
+        use cpui::Shortcut;
+        let mut target = cpui::Offscreen::new(732., 360., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let mut app = Harness {
+            plugin: JsonPlugin::fresh(),
+            ready: false,
+            initial: None,
+        };
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut app);
+        }
+        app.plugin.editor.cursor = SAMPLE_JSON.find("kite").unwrap();
+        for shortcut in [Shortcut::new('x').ctrl(), Shortcut::command('x')] {
+            ctx.input.push_shortcut(shortcut);
+            let out = ctx.frame(&mut target, &mut app);
+            assert_eq!(out.clipboard.as_deref(), Some("  \"name\": \"kite\",\n"));
+            assert!(!app.plugin.editor.text.contains("name"));
+            ctx.input.push_shortcut(Shortcut::command('z'));
+            ctx.frame(&mut target, &mut app);
+            assert_eq!(app.plugin.editor.text, SAMPLE_JSON);
+        }
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('x'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, SAMPLE_JSON);
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        click(&mut ctx, &mut target, &mut app, 90., 340.);
+        assert_eq!(app.plugin.focus, Focus::Filter);
+        ctx.input.push_shortcut(Shortcut::command('x'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, SAMPLE_JSON);
+    }
+
     #[test]
     fn offscreen_pointer_and_keyboard_harness() {
         let width = 732u32;
@@ -2206,23 +2625,6 @@ mod tests {
         if let Some(dir) = &shots {
             save_bmp(dir, "h-default.bmp", &target.snapshot());
         }
-
-        let click = |ctx: &mut cpui::Context,
-                     target: &mut cpui::Offscreen,
-                     app: &mut Harness,
-                     x: f32,
-                     y: f32| {
-            ctx.input.pointer = Some((x, y));
-            ctx.frame(target, app);
-            ctx.input.pressed = true;
-            ctx.input.down = true;
-            ctx.frame(target, app);
-            ctx.input.pressed = false;
-            ctx.input.released = true;
-            ctx.input.down = false;
-            ctx.frame(target, app);
-            ctx.frame(target, app);
-        };
 
         // Fold line 5 (`"features": [`), then unfold it again.
         click(
@@ -2351,14 +2753,18 @@ mod tests {
         assert_eq!(app.plugin.editor.text, "{\"a\":1}");
 
         // Drag selection from just after `{` to after `"a`.
+        // The active monospace font has different advances on macOS and Windows.
+        ctx.frame(&mut target, &mut app);
+        let after_brace = CODE_LEFT + app.plugin.first_row_x[1];
+        let after_a = CODE_LEFT + app.plugin.first_row_x[3];
         let drag_y = PAD_TOP + 10.0;
-        ctx.input.pointer = Some((CODE_LEFT + 4.0, drag_y));
+        ctx.input.pointer = Some((after_brace, drag_y));
         ctx.frame(&mut target, &mut app);
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut target, &mut app);
         ctx.input.pressed = false;
-        ctx.input.pointer = Some((CODE_LEFT + 22.0, drag_y));
+        ctx.input.pointer = Some((after_a, drag_y));
         ctx.frame(&mut target, &mut app);
         ctx.input.released = true;
         ctx.input.down = false;
@@ -2394,13 +2800,7 @@ mod tests {
 
         // Click after `{`, extend a selection with Shift+Right, then copy via
         // the toolbar's minify-copy icon (notice only; clipboard is offscreen).
-        click(
-            &mut ctx,
-            &mut target,
-            &mut app,
-            CODE_LEFT + 4.0,
-            PAD_TOP + 10.0,
-        );
+        click(&mut ctx, &mut target, &mut app, after_brace, PAD_TOP + 10.0);
         ctx.input.shift = true;
         ctx.input.push_key(Key::Right);
         ctx.frame(&mut target, &mut app);
@@ -2432,6 +2832,17 @@ mod tests {
         app.plugin.notice.as_mut().unwrap().shown_at = Instant::now() - Duration::from_secs(10);
         ctx.frame(&mut target, &mut app);
         assert!(app.plugin.notice.is_none());
+
+        // Composition is drawn separately; only committed text replaces the selection.
+        ctx.input.push_shortcut(cpui::Shortcut::command('a'));
+        ctx.frame(&mut target, &mut app);
+        ctx.input.preedit = "zhong".into();
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\"a\":1}");
+        ctx.input.preedit.clear();
+        ctx.input.text.push_str("{\"中文\":\"风筝🪁\"}");
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.plugin.editor.text, "{\"中文\":\"风筝🪁\"}");
 
         // Light-theme default rendering of the same scene.
         let mut light_target =
